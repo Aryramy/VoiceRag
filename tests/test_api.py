@@ -24,6 +24,19 @@ def test_fastapi_endpoints():
 
     print("=== All FastAPI Gateway tests passed! ===")
 
+def test_token_endpoint_disabled_voice():
+    from app.config import settings
+    client = TestClient(app)
+
+    orig_voice = settings.VOICE_PROVIDER
+    try:
+        settings.VOICE_PROVIDER = "disabled"
+        res = client.get("/api/token?room_name=test-room")
+        assert res.status_code == 400
+        assert "Voice is disabled in Settings" in res.json().get("detail", "")
+    finally:
+        settings.VOICE_PROVIDER = orig_voice
+
 if __name__ == "__main__":
     test_fastapi_endpoints()
 

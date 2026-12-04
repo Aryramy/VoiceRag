@@ -1,0 +1,188 @@
+[
+  {
+    "turn": 1,
+    "query": "كم يوم عمل يستغرق تصميم التقارير السنوية والمطبوعات؟",
+    "expected": "10-12 business days in Arabic for Reports / Publications",
+    "detected_language": "ar",
+    "translated_query": "Annual Reports Publications lead time",
+    "retrieved_chunk_count": 8,
+    "retrieved_chunks": [
+      {
+        "id": "chunk_3496ad1e-94c0-4dbd-a654-a7f93b860ec1",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.525,
+        "snippet": "MCIT Qatar — PRC Service Level Agreement   2026   ||||5–7|Requires final content,| |---|---|---|---|---| |Design|Brochures<br>/ Flyers|Multi-page or s..."
+      },
+      {
+        "id": "chunk_9e222001-8921-4b66-8bb0-b10fe1b17de3",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.5,
+        "snippet": "|||Short (10–15 pages): 10–13| |---|---|---| |Strategy / Policy<br>Document|Editorial and language review of high-<br>level strategies, frameworks, or..."
+      },
+      {
+        "id": "chunk_c9a9a4df-5096-472f-b45c-1c836d303526",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.38095238095238093,
+        "snippet": "#### **3.1 Content Services**   **Scope:** Written materials, translations, editorial support, content strategy.   ##### **3.1.1 Timeline Scale by Wor..."
+      }
+    ],
+    "response": "يستغرق تصميم التقارير والمنشورات السنوية من 10 إلى 12 يوم عمل.",
+    "execution_time_sec": 3.13,
+    "passed": true
+  },
+  {
+    "turn": 2,
+    "query": "ما هي المتطلبات الأساسية للبدء في تصميم العروض التقديمية والإنفوجرافيك؟",
+    "expected": "Finalized text and data required in Arabic",
+    "detected_language": "ar",
+    "translated_query": "Presentations Infographics requirements prerequisites",
+    "retrieved_chunk_count": 8,
+    "retrieved_chunks": [
+      {
+        "id": "chunk_3496ad1e-94c0-4dbd-a654-a7f93b860ec1",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.7,
+        "snippet": "MCIT Qatar — PRC Service Level Agreement   2026   ||||5–7|Requires final content,| |---|---|---|---|---| |Design|Brochures<br>/ Flyers|Multi-page or s..."
+      },
+      {
+        "id": "chunk_873a15a7-bc7b-4e38-b934-1e1e2f6cfcf2",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.5,
+        "snippet": "## **9. Appendix: Request Communication Templates**   This appendix contains the standard email templates used across the request management process. ..."
+      },
+      {
+        "id": "chunk_7aa07b27-8309-46da-a4da-857973e0722d",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.47619047619047616,
+        "snippet": "MCIT Qatar — PRC Service Level Agreement   2026   |||by MCIT.|days|and team readiness.| |---|---|---|---|---| |Videography|<sup>Interview /</sup><br>T..."
+      }
+    ],
+    "response": "تتطلب عملية تصميم العروض التقديمية والإنفوجرافيك توفير النصوص والبيانات النهائية للبدء في العمل.",
+    "execution_time_sec": 3.37,
+    "passed": true
+  },
+  {
+    "turn": 3,
+    "query": "إذا أردت تغطية تصوير لفعالية، قبل كم يوم يجب أن أقدم الطلب؟",
+    "expected": "At least 2-3 business days prior in Arabic for Photography",
+    "detected_language": "ar",
+    "translated_query": "Event photography coverage lead time",
+    "retrieved_chunk_count": 8,
+    "retrieved_chunks": [
+      {
+        "id": "chunk_63aab5f6-8596-4372-a1b5-ea33bf3c9c00",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.75,
+        "snippet": "|Reports and data-driven deliverables require<br>finalized text and data.|SLA clock begins only once finalized text<br>and data are received.| |---|--..."
+      },
+      {
+        "id": "chunk_3496ad1e-94c0-4dbd-a654-a7f93b860ec1",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.6,
+        "snippet": "MCIT Qatar — PRC Service Level Agreement   2026   ||||5–7|Requires final content,| |---|---|---|---|---| |Design|Brochures<br>/ Flyers|Multi-page or s..."
+      },
+      {
+        "id": "chunk_260f7f97-0b8d-4cd9-92c6-f2fe546f56e6",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.41666666666666663,
+        "snippet": "##### **3.5.1 Dependencies, Considerations, and Exceptions**   |**Dependency / Exception**|**Impact on SLA**| |---|---| |Coordination and response to ..."
+      }
+    ],
+    "response": "يجب تقديم طلب تغطية تصوير الفعالية قبل يومين إلى ثلاثة أيام عمل على الأقل لضمان التنسيق وجاهزية الفريق.",
+    "execution_time_sec": 2.44,
+    "passed": true
+  },
+  {
+    "turn": 4,
+    "query": "What is the completion time for Agenda / Invitations?",
+    "expected": "2-3 business days in English (verifying it does not say 1 business day for Media Invitations)",
+    "detected_language": "en",
+    "translated_query": "Agenda Invitations completion time",
+    "retrieved_chunk_count": 8,
+    "retrieved_chunks": [
+      {
+        "id": "chunk_faddabae-a614-48ca-83ab-eb0fe87bf1ca",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 1.0,
+        "snippet": "## **3. Service Categories and Completion Times**   The completion times in this section indicate how long PRC requires delivery of a service after re..."
+      },
+      {
+        "id": "chunk_211f7fcc-34af-44cc-8d4b-d61182f11397",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.38888888888888884,
+        "snippet": "#### **3.5 Press Office Services**   **Scope:** Media relations, press conferences, spokesperson coordination, and media monitoring.   **Note:** Some ..."
+      },
+      {
+        "id": "chunk_c1f4e7dd-cb6a-4383-804f-2dbc00c6a1d0",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.3645833333333333,
+        "snippet": "#### **3.7 Events Services**   **Scope:** Event management, coordination, execution, and post-event analysis.   **Note:** Some requested services migh..."
+      }
+    ],
+    "response": "The completion time for Agenda / Invitations is 2–3 business days.",
+    "execution_time_sec": 2.91,
+    "passed": true
+  },
+  {
+    "turn": 5,
+    "query": "How many business days does it take to design annual reports and publications?",
+    "expected": "10-12 business days in English (verifying it does not repeat the Arabic response from Turn 1)",
+    "detected_language": "en",
+    "translated_query": "Annual reports publications design lead time",
+    "retrieved_chunk_count": 8,
+    "retrieved_chunks": [
+      {
+        "id": "chunk_3496ad1e-94c0-4dbd-a654-a7f93b860ec1",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.54,
+        "snippet": "MCIT Qatar — PRC Service Level Agreement   2026   ||||5–7|Requires final content,| |---|---|---|---|---| |Design|Brochures<br>/ Flyers|Multi-page or s..."
+      },
+      {
+        "id": "chunk_9e222001-8921-4b66-8bb0-b10fe1b17de3",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.5,
+        "snippet": "|||Short (10–15 pages): 10–13| |---|---|---| |Strategy / Policy<br>Document|Editorial and language review of high-<br>level strategies, frameworks, or..."
+      },
+      {
+        "id": "chunk_cb61e093-c8a7-4aac-b7d4-d2d688d07a13",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.47619047619047616,
+        "snippet": "##### **3.4.3 Accessibility and Quality Assurance**   |**Request Type**|**Completion Time**| |---|---| |Accessibility audit (evaluation for desktop an..."
+      }
+    ],
+    "response": "The completion time for designing reports and publications is 10–12 business days.",
+    "execution_time_sec": 2.03,
+    "passed": true
+  },
+  {
+    "turn": 6,
+    "query": "If I want photography coverage for an event, how many days in advance must I submit the request?",
+    "expected": "2-3 business days prior in English",
+    "detected_language": "en",
+    "translated_query": "Photography coverage request lead time",
+    "retrieved_chunk_count": 8,
+    "retrieved_chunks": [
+      {
+        "id": "chunk_63aab5f6-8596-4372-a1b5-ea33bf3c9c00",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.6,
+        "snippet": "|Reports and data-driven deliverables require<br>finalized text and data.|SLA clock begins only once finalized text<br>and data are received.| |---|--..."
+      },
+      {
+        "id": "chunk_3496ad1e-94c0-4dbd-a654-a7f93b860ec1",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.5625,
+        "snippet": "MCIT Qatar — PRC Service Level Agreement   2026   ||||5–7|Requires final content,| |---|---|---|---|---| |Design|Brochures<br>/ Flyers|Multi-page or s..."
+      },
+      {
+        "id": "chunk_260f7f97-0b8d-4cd9-92c6-f2fe546f56e6",
+        "source_file": "PRC SLA Internal.pdf",
+        "score": 0.41666666666666663,
+        "snippet": "##### **3.5.1 Dependencies, Considerations, and Exceptions**   |**Dependency / Exception**|**Impact on SLA**| |---|---| |Coordination and response to ..."
+      }
+    ],
+    "response": "You must submit your request for photography coverage at least 2–3 business days prior to the event to ensure team readiness.",
+    "execution_time_sec": 2.17,
+    "passed": true
+  }
+]

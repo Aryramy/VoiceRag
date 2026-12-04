@@ -7,13 +7,30 @@ const BACKEND_URL = process.env.FASTAPI_BACKEND_URL || "http://127.0.0.1:8000";
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
-    const { session_id, message } = body;
+    const { session_id, message, stream } = body;
 
     if (!session_id || !message) {
       return NextResponse.json(
         { error: "session_id and message are required" },
         { status: 400 }
       );
+    }
+
+    if (stream) {
+      const response = await fetch(`${BACKEND_URL}/api/chat/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id, message, stream: true }),
+      });
+
+      return new Response(response.body, {
+        status: response.status,
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache, no-transform",
+          "Connection": "keep-alive",
+        },
+      });
     }
 
     const response = await fetch(`${BACKEND_URL}/api/chat`, {

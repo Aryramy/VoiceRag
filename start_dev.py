@@ -72,6 +72,61 @@ def check_livekit_port(host="127.0.0.1", port=7880):
         sock.close()
 
 
+def cleanup_stale_ports(ports=(8000, 3000)):
+    """Ensures ports required by FastAPI (8000) and Next.js (3000) are cleared of orphaned processes."""
+    for port in ports:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.5)
+        try:
+            res = sock.connect_ex(("127.0.0.1", port))
+            if res == 0:
+                print(f"{YELLOW}[Cleanup] Port {port} is occupied by an existing process. Releasing...{RESET}")
+                if sys.platform == "win32":
+                    try:
+                        out = subprocess.check_output(
+                            f'powershell -NoProfile -Command "(Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue).OwningProcess"',
+                            shell=True,
+                            text=True
+                        ).strip()
+                        if out:
+                            for pid_str in set(out.split()):
+                                try:
+                                    pid = int(pid_str)
+                                    if pid > 4:
+                                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+                                        print(f"{GREEN}[OK] Released port {port} (Terminated PID {pid}){RESET}")
+                                except ValueError:
+                                    pass
+                    except Exception as e:
+                        print(f"{YELLOW}[WARN] Could not automatically clear port {port}: {e}{RESET}")
+        finally:
+            sock.close()
+
+
+def cleanup_stale_qdrant_locks():
+    """Terminates any orphaned pytest processes holding locks on embedded Qdrant storage."""
+    if sys.platform == "win32":
+        try:
+            out = subprocess.check_output(
+                'powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like \'*pytest*\' } | Select-Object -ExpandProperty ProcessId"',
+                shell=True,
+                text=True,
+                errors="ignore"
+            ).strip()
+            if out:
+                my_pid = os.getpid()
+                for pid_str in set(out.split()):
+                    try:
+                        pid = int(pid_str)
+                        if pid > 4 and pid != my_pid:
+                            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+                            print(f"{GREEN}[OK] Terminated orphaned test process PID {pid} to release Qdrant locks.{RESET}")
+                    except ValueError:
+                        pass
+        except Exception as e:
+            pass
+
+
 def run_preflight_tests():
     """Executes integration tests. Halts execution if any test fails."""
     print(f"\n{BLUE}=========================================={RESET}")
@@ -109,14 +164,25 @@ def boot_servers():
     
     try:
         # 1. FastAPI Backend (Port 8000)
+        # Use ProactorEventLoop and restrict reload_dirs to 'app' to avoid Windows select() 512 FD limit
         print(f"{BLUE}[1/3] Starting FastAPI Backend (uvicorn)...{RESET}")
-        backend_cmd = [sys.executable, "-m", "uvicorn", "app.main:app", "--reload", "--port", "8000"]
+        backend_cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import sys, uvicorn; "
+                "loop_val = 'asyncio:ProactorEventLoop' if sys.platform == 'win32' else 'auto'; "
+                "uvicorn.run('app.main:app', host='127.0.0.1', port=8000, reload=True, reload_dirs=['app'], loop=loop_val)"
+            ),
+        ]
         processes.append(("FastAPI Backend", subprocess.Popen(backend_cmd, env=env)))
 
         # 2. LiveKit Python Agent Worker
         print(f"{BLUE}[2/3] Starting LiveKit Agent Worker...{RESET}")
+        worker_env = env.copy()
+        worker_env["IS_WORKER"] = "1"
         worker_cmd = [sys.executable, "app/worker/livekit_worker.py", "dev"]
-        processes.append(("LiveKit Agent Worker", subprocess.Popen(worker_cmd, env=env)))
+        processes.append(("LiveKit Agent Worker", subprocess.Popen(worker_cmd, env=worker_env)))
 
         # 3. Next.js Frontend (Port 3000)
         frontend_dir = os.path.abspath("./frontend")
@@ -148,11 +214,14 @@ def boot_servers():
         print(f"\n\n{YELLOW}[Shutdown] Stopping all child processes...{RESET}")
         for name, proc in processes:
             if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                if is_windows:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                else:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
         print(f"{GREEN}[OK] All services stopped successfully.{RESET}")
         sys.exit(0)
 
@@ -160,5 +229,7 @@ def boot_servers():
 if __name__ == "__main__":
     check_virtual_env()
     check_livekit_port()  # Halts early if 7880 is not listening
+    cleanup_stale_ports((8000, 3000))
+    cleanup_stale_qdrant_locks()
     run_preflight_tests()
     boot_servers()

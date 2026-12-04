@@ -1,7 +1,234 @@
 import os
+from pathlib import Path
+from typing import Optional, Tuple, List, Any, Dict
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# Canonical certified voices per family
+GEMINI_VOICES: Dict[str, str] = {
+    "kore": "Kore",
+    "puck": "Puck",
+    "leda": "Leda",
+    "fenrir": "Fenrir",
+    "aoede": "Aoede",
+    "charon": "Charon",
+}
+
+OPENAI_VOICES: Dict[str, str] = {
+    "alloy": "alloy",
+    "echo": "echo",
+    "fable": "fable",
+    "onyx": "onyx",
+    "nova": "nova",
+    "shimmer": "shimmer",
+    "ash": "ash",
+    "sage": "sage",
+    "coral": "coral",
+}
+
+ELEVENLABS_VOICES: Dict[str, str] = {
+    "george": "george",
+    "rachel": "rachel",
+    "adam": "adam",
+    "alice": "alice",
+    "bella": "bella",
+    "bill": "bill",
+    "brian": "brian",
+    "callum": "callum",
+    "charlie": "charlie",
+    "charlotte": "charlotte",
+    "chris": "chris",
+    "daniel": "daniel",
+    "eric": "eric",
+    "jessica": "jessica",
+    "laura": "laura",
+    "lauren": "lauren",
+    "liam": "liam",
+    "lily": "lily",
+    "matilda": "matilda",
+    "river": "river",
+    "sarah": "sarah",
+    "will": "will",
+    "21m00tcm4tlvdq8ikwam": "rachel",
+    "jbfqncbsd6rmkjvdrzzb": "george",
+}
+
+FAMILY_DEFAULTS: Dict[str, Dict[str, str]] = {
+    "gemini": {"en": "Kore", "hi": "Puck", "ar": "Leda", "default": "Kore"},
+    "openai": {"en": "alloy", "hi": "nova", "ar": "sage", "default": "alloy"},
+    "elevenlabs": {"en": "george", "hi": "rachel", "ar": "george", "default": "george"},
+    "openrouter_dynamic": {"en": "default", "hi": "default", "ar": "default", "default": "default"},
+}
+
+
+def resolve_tts_voice(
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    language: Optional[str] = None,
+    config: Optional[Any] = None,
+    *,
+    lang: Optional[str] = None,
+    requested_voice: Optional[str] = None,
+    **kwargs
+) -> Tuple[str, str, bool]:
+    """
+    Canonical voice resolver for VoiceRag.
+    Resolves (requested_voice_id, effective_voice_id, fallback_applied).
+
+    Handles language mapping (EN, HI, AR) across Gemini, OpenAI, OpenRouter,
+    and CheaperInference without split-brain ambiguity.
+    """
+    p_norm = (provider or "").lower().replace("-", "").replace("_", "")
+    m_norm = (model or "").lower().strip()
+    l_norm = (lang or language or "en").lower().strip()
+
+    # 1. Determine target language category: en | hi | ar
+    if any(h in l_norm for h in ("hi", "hin", "hinglish", "urdu")):
+        lang_cat = "hi"
+    elif any(a in l_norm for a in ("ar", "ara", "arabic", "gulf", "qatari")):
+        lang_cat = "ar"
+    else:
+        lang_cat = "en"
+
+    # 2. Determine voice family
+    if p_norm == "openai":
+        family = "openai"
+        valid_map = OPENAI_VOICES
+    elif p_norm == "gemini":
+        family = "gemini"
+        valid_map = GEMINI_VOICES
+    elif p_norm == "openrouter":
+        if "elevenlabs" in m_norm or "eleven" in m_norm:
+            family = "elevenlabs"
+            valid_map = ELEVENLABS_VOICES
+        elif "openai" in m_norm or "tts-1" in m_norm:
+            family = "openai"
+            valid_map = OPENAI_VOICES
+        elif "gemini" in m_norm:
+            family = "gemini"
+            valid_map = GEMINI_VOICES
+        else:
+            family = "openrouter_dynamic"
+            valid_map = {}
+    elif "elevenlabs" in m_norm or "eleven" in m_norm:
+        family = "elevenlabs"
+        valid_map = ELEVENLABS_VOICES
+    elif "gemini" in m_norm:
+        family = "gemini"
+        valid_map = GEMINI_VOICES
+    elif "tts" in m_norm or "openai" in m_norm:
+        family = "openai"
+        valid_map = OPENAI_VOICES
+    else:
+        family = "openai"
+        valid_map = OPENAI_VOICES
+
+    family_defs = FAMILY_DEFAULTS[family]
+    canonical_default = family_defs.get(lang_cat, family_defs["default"])
+
+    # 2.5. Dedicated handling for Gemini Multimodal Live API
+    cfg_obj = config if (config is not None and not isinstance(config, str)) else settings
+    def get_val(k: str) -> str:
+        if isinstance(cfg_obj, dict):
+            return str(cfg_obj.get(k, "") or "")
+        return str(getattr(cfg_obj, k, "") or "")
+
+    if "live" in m_norm:
+        if lang_cat == "hi":
+            cand_live = requested_voice or get_val("TTS_VOICE_HI") or get_val("GEMINI_TTS_VOICE_HI") or "Fenrir"
+        elif lang_cat == "ar":
+            cand_live = requested_voice or get_val("TTS_VOICE_AR") or get_val("GEMINI_TTS_VOICE_AR") or "Aoede"
+        else:
+            cand_live = requested_voice or (config if isinstance(config, str) and config.strip() else None) or get_val("GEMINI_LIVE_VOICE") or get_val("TTS_VOICE_EN") or get_val("GEMINI_TTS_VOICE_EN") or "Charon"
+        eff_live = GEMINI_VOICES.get(cand_live.lower(), "Charon")
+        return (cand_live, eff_live, cand_live.lower() not in GEMINI_VOICES)
+
+    # 3. Determine requested voice candidate
+    requested_voice_candidate = (requested_voice or "").strip()
+
+    if not requested_voice_candidate:
+        if isinstance(config, str) and config.strip():
+            requested_voice_candidate = config.strip()
+        else:
+
+            if lang_cat == "hi":
+                # 1. Canonical key: TTS_VOICE_HI
+                requested_voice_candidate = get_val("TTS_VOICE_HI")
+                # 2. Provider-specific legacy keys
+                if not requested_voice_candidate:
+                    if p_norm == "gemini" or family == "gemini":
+                        requested_voice_candidate = get_val("GEMINI_TTS_VOICE_HI")
+                    elif family == "elevenlabs":
+                        requested_voice_candidate = get_val("TTS_HINGLISH_VOICE")
+
+            elif lang_cat == "ar":
+                # 1. Canonical key: TTS_VOICE_AR
+                requested_voice_candidate = get_val("TTS_VOICE_AR")
+                # 2. Provider-specific legacy keys
+                if not requested_voice_candidate:
+                    if p_norm == "gemini" or family == "gemini":
+                        requested_voice_candidate = get_val("GEMINI_TTS_VOICE_AR")
+
+            else:  # en
+                cand_gen = get_val("TTS_VOICE")
+                cand_en = get_val("TTS_VOICE_EN")
+                gemini_en = get_val("GEMINI_TTS_VOICE_EN")
+                openrouter_voice = get_val("OPENROUTER_TTS_VOICE")
+                default_v = get_val("GEMINI_TTS_DEFAULT_VOICE") or canonical_default
+
+                # Canonical key TTS_VOICE takes strict precedence over provider-specific / legacy keys
+                if cand_gen:
+                    requested_voice_candidate = cand_gen
+                elif p_norm == "gemini" or family == "gemini":
+                    requested_voice_candidate = gemini_en or cand_en or default_v
+                elif p_norm == "openrouter" or family == "elevenlabs":
+                    requested_voice_candidate = openrouter_voice or cand_en or default_v
+                else:
+                    requested_voice_candidate = cand_en or default_v
+
+    # If no candidate was requested in config/env, default to canonical default
+    if not requested_voice_candidate:
+        requested_voice_candidate = canonical_default
+
+    # 4. Check if requested voice is valid in this family
+    req_clean = requested_voice_candidate.strip().lower()
+    if req_clean in valid_map:
+        effective_voice = valid_map[req_clean]
+        fallback_applied = False
+    elif p_norm == "openrouter" and req_clean:
+        if family == "elevenlabs" and req_clean in OPENAI_VOICES:
+            effective_voice = canonical_default
+            fallback_applied = True
+        elif family == "openai" and (req_clean in GEMINI_VOICES or req_clean in ELEVENLABS_VOICES):
+            effective_voice = canonical_default
+            fallback_applied = True
+        elif family == "gemini" and (req_clean in OPENAI_VOICES or req_clean in ELEVENLABS_VOICES):
+            effective_voice = canonical_default
+            fallback_applied = True
+        elif family in ("elevenlabs", "openai", "gemini"):
+            # Known fixed voice set on OpenRouter model (e.g. ElevenLabs), unknown voice must fall back!
+            effective_voice = canonical_default
+            fallback_applied = True
+        else:
+            effective_voice = requested_voice_candidate.strip()
+            fallback_applied = False
+    elif family == "openrouter_dynamic" and req_clean:
+        # OpenRouter supports diverse multi-provider model voices (qwen, kokoro, deepgram, heygen, mistral, mai, etc.)
+        effective_voice = requested_voice_candidate.strip()
+        fallback_applied = False
+    else:
+        effective_voice = canonical_default
+        fallback_applied = True
+
+    return requested_voice_candidate, effective_voice, fallback_applied
+
+
 class Settings(BaseSettings):
+    # Admin Control Plane & RBAC
+    ADMIN_PASSWORD: str = "admin123"
+    ADMIN_SESSION_SECRET: str = "voicerag_secret_admin_session_key_2026"
+
     # OpenRouter LLM / Embedding configuration (Primary upstream routing)
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
@@ -9,9 +236,40 @@ class Settings(BaseSettings):
     OPENROUTER_FAST_MODEL: str = "meta-llama/llama-3.1-8b-instruct"
     OPENROUTER_EMBEDDING_MODEL: str = "text-embedding-3-small"
 
+    # OpenAI API Configuration
+    OPENAI_API_KEY: str = ""
+    OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+    OPENAI_CHAT_MODEL: str = "gpt-4o-mini"
+    OPENAI_FAST_MODEL: str = "gpt-4o-mini"
+
+    # Routing Mode: "manual" | "smart_router" | "openrouter_auto"
+    ROUTING_MODE: str = "smart_router"
+
+    # Embedding Provider: "local" | "gemini" | "openai"
+    EMBEDDING_PROVIDER: str = "local"
+
+    # Voice Provider override ("disabled" | "gemini" | "openrouter" | "openai" | None)
+    VOICE_PROVIDER: Optional[str] = None
+
+    # Local LLM & Offline RAG Configuration
+    LOCAL_LLM_URL: str = "http://127.0.0.1:11434"
+    LOCAL_LLM_API_KEY: str = ""
+    LOCAL_LLM_MODEL: str = ""
+    LOCAL_CHAT_RUNTIME: str = "ollama"
+    LOCAL_DISABLE_THINKING: bool = True
+    LOCAL_SCRUB_THINK_TAGS: bool = True
+    LOCAL_MAX_TOKENS: int = 200
+    LOCAL_NUM_CTX: int = 4096
+
+    OFFLINE_EMBED_MODEL: str = "qwen3-embedding:0.6b"
+    OFFLINE_RERANK_ENABLED: bool = True
+    OFFLINE_RERANK_MODEL: str = "BAAI/bge-reranker-v2-m3"
+    OFFLINE_RERANK_THRESHOLD: float = 0.35
+    OFFLINE_QDRANT_PATH: str = "./qdrant_local_db"
+
     # Provider Selection: "gemini" | "openai" | "openrouter" | "cheaper_inference"
     STT_PROVIDER: str = "gemini"
-    TTS_PROVIDER: str = "gemini"
+    TTS_PROVIDER: str = "openai"
 
     # Google Gemini API configuration
     GEMINI_API_KEY: str = ""
@@ -24,13 +282,20 @@ class Settings(BaseSettings):
     GEMINI_TTS_VOICE_AR: str = "Leda"
     GEMINI_TTS_DEFAULT_VOICE: str = "Kore"
 
+    # Gemini Multimodal Live API (Bidirectional WebSocket Audio & Extended Reasoning)
+    VOICE_MODE: str = "standard"  # "standard" | "gemini_live"
+    GEMINI_LIVE_MODEL: str = "gemini-3.8-live"
+    GEMINI_LIVE_VOICE: str = "Charon"
+    GEMINI_LIVE_THINKING_LEVEL: str = "LOW"
+    GEMINI_LIVE_SYSTEM_INSTRUCTION: str = ""
+    GEMINI_LIVE_ENABLED: bool = False
+
     # LLM Provider selection: "gemini" | "openrouter" | "openai"
     LLM_PROVIDER: str = "gemini"
     GEMINI_CHAT_MODEL: str = "gemini-3.1-flash-lite"
     GEMINI_FAST_MODEL: str = "gemini-3.1-flash-lite"
 
     # CheaperInference & Audio Cascade configuration
-    # CheaperInference & Audio Cascade configuration (Secondary fallback when OpenRouter key is absent)
     CHEAPER_INFERENCE_API_KEY: str = ""
     CHEAPER_INFERENCE_BASE_URL: str = "https://api.cheaperinference.com/v1"
     CHEAPER_INFERENCE_MODEL: str = "deepseek-v4-flash-0731"
@@ -42,10 +307,13 @@ class Settings(BaseSettings):
 
     TTS_API_KEY: str = ""
     TTS_BASE_URL: str = ""
-    TTS_MODEL: str = "tts-1"
-    TTS_VOICE: str = "alloy"
+    TTS_MODEL: str = "gemini-3.8-flash-lite-tts"
+    TTS_VOICE: str = "Kore"
+    TTS_VOICE_EN: str = ""
+    TTS_VOICE_HI: str = ""
+    TTS_VOICE_AR: str = ""
     TTS_HINGLISH_MODEL: str = "eleven-multilingual-v2"
-    TTS_HINGLISH_VOICE: str = "q6lbiuyq6L1H58xIpLAN"
+    TTS_HINGLISH_VOICE: str = "rachel"
 
     # LLM / Embedding provider overrides (Secondary fallback when OpenRouter key is absent)
     LLM_API_KEY: str = ""
@@ -63,17 +331,61 @@ class Settings(BaseSettings):
     OPENROUTER_TTS_MODEL: str = "elevenlabs/eleven-v4-turbo"
     OPENROUTER_TTS_VOICE: str = "george"
 
+    OPENAI_TTS_BASE_URL: str = "https://api.openai.com/v1"
+    OPENAI_TTS_MODEL: str = "tts-1"
+    OPENAI_TTS_VOICE: str = "alloy"
+
+    @property
+    def effective_stt_provider(self) -> str:
+        prov = (self.STT_PROVIDER or "gemini").lower().strip()
+        if prov == "gemini" and self.GEMINI_API_KEY:
+            return "gemini"
+        elif prov in ("cheaper_inference", "cheaperinference") and (self.CHEAPER_INFERENCE_API_KEY or self.STT_API_KEY):
+            return "cheaperinference"
+        elif prov == "openrouter" and self.OPENROUTER_API_KEY:
+            return "openrouter"
+        elif prov == "openai" and (self.OPENAI_API_KEY or self.STT_API_KEY):
+            return "openai"
+        # Fallback to configured keys
+        if self.GEMINI_API_KEY:
+            return "gemini"
+        if self.OPENAI_API_KEY:
+            return "openai"
+        if self.OPENROUTER_API_KEY:
+            return "openrouter"
+        if self.CHEAPER_INFERENCE_API_KEY:
+            return "cheaperinference"
+        return "cheaperinference" if prov in ("cheaper_inference", "cheaperinference") else prov
+
     @property
     def effective_stt_api_key(self) -> str:
-        return self.OPENROUTER_API_KEY or self.STT_API_KEY or self.CHEAPER_INFERENCE_API_KEY
+        if self.STT_API_KEY:
+            return self.STT_API_KEY
+        prov = self.effective_stt_provider
+        if prov == "gemini":
+            return self.GEMINI_API_KEY
+        if prov in ("cheaperinference", "cheaper_inference"):
+            return self.CHEAPER_INFERENCE_API_KEY
+        if prov == "openai":
+            return self.OPENAI_API_KEY or self.CHEAPER_INFERENCE_API_KEY
+        if prov == "openrouter":
+            return self.OPENROUTER_API_KEY
+        return self.OPENAI_API_KEY or self.OPENROUTER_API_KEY or self.CHEAPER_INFERENCE_API_KEY
 
     @property
     def effective_stt_base_url(self) -> str:
-        if self.OPENROUTER_API_KEY:
+        if self.STT_BASE_URL:
+            return self.STT_BASE_URL
+        prov = self.effective_stt_provider
+        if prov in ("cheaperinference", "cheaper_inference"):
+            return self.CHEAPER_INFERENCE_BASE_URL
+        if prov == "openrouter":
             if self.OPENROUTER_STT_BASE_URL and "cheaperinference" not in self.OPENROUTER_STT_BASE_URL.lower():
                 return self.OPENROUTER_STT_BASE_URL
             return self.OPENROUTER_BASE_URL
-        return self.STT_BASE_URL or self.CHEAPER_INFERENCE_BASE_URL
+        if prov == "openai":
+            return self.OPENAI_BASE_URL
+        return ""
 
     @property
     def is_openrouter_stt(self) -> bool:
@@ -81,143 +393,310 @@ class Settings(BaseSettings):
 
     @property
     def effective_stt_model(self) -> str:
+        if self.effective_stt_provider == "gemini":
+            return self.GEMINI_STT_MODEL or "gemini-3.5-transcribe-live"
         if self.is_openrouter_stt:
-            # livekit.plugins.openai forces verbose_json for exact "whisper-1", which OpenRouter rejects with HTTP 400
             if self.OPENROUTER_STT_MODEL and self.OPENROUTER_STT_MODEL != "whisper-1":
                 return self.OPENROUTER_STT_MODEL
             return "openai/gpt-4o-mini-transcribe"
         return self.STT_MODEL or "whisper-1"
 
     @property
+    def effective_tts_provider(self) -> str:
+        prov = (self.TTS_PROVIDER or "openai").lower().strip()
+        if prov == "gemini" and self.GEMINI_API_KEY:
+            return "gemini"
+        elif prov in ("cheaper_inference", "cheaperinference") and (self.CHEAPER_INFERENCE_API_KEY or self.TTS_API_KEY):
+            return "cheaperinference"
+        elif prov == "openrouter" and self.OPENROUTER_API_KEY:
+            return "openrouter"
+        elif prov == "openai" and (self.OPENAI_API_KEY or self.TTS_API_KEY):
+            return "openai"
+        # Fallback to configured keys
+        if self.GEMINI_API_KEY:
+            return "gemini"
+        if self.OPENAI_API_KEY:
+            return "openai"
+        if self.OPENROUTER_API_KEY:
+            return "openrouter"
+        if self.CHEAPER_INFERENCE_API_KEY:
+            return "cheaperinference"
+        return "cheaperinference" if prov in ("cheaper_inference", "cheaperinference") else prov
+
+    @property
     def effective_tts_api_key(self) -> str:
-        return self.OPENROUTER_API_KEY or self.TTS_API_KEY or self.CHEAPER_INFERENCE_API_KEY
+        prov = self.effective_tts_provider
+        if prov == "gemini":
+            return self.GEMINI_API_KEY
+        if prov == "openrouter":
+            return self.OPENROUTER_API_KEY
+        if prov in ("cheaperinference", "cheaper_inference"):
+            return self.CHEAPER_INFERENCE_API_KEY or self.TTS_API_KEY
+        if prov == "openai":
+            if self.OPENAI_API_KEY:
+                return self.OPENAI_API_KEY
+            if self.TTS_API_KEY and not self.TTS_API_KEY.startswith("ci_") and not self.TTS_API_KEY.startswith("sk-or-"):
+                return self.TTS_API_KEY
+            return self.OPENAI_API_KEY
+        return self.OPENROUTER_API_KEY or self.CHEAPER_INFERENCE_API_KEY or self.OPENAI_API_KEY
 
     @property
     def effective_tts_base_url(self) -> str:
-        if self.OPENROUTER_API_KEY:
-            if self.OPENROUTER_TTS_BASE_URL and "cheaperinference" not in self.OPENROUTER_TTS_BASE_URL.lower():
-                return self.OPENROUTER_TTS_BASE_URL
-            return self.OPENROUTER_BASE_URL
-        return self.TTS_BASE_URL or self.CHEAPER_INFERENCE_BASE_URL
+        prov = self.effective_tts_provider
+        if prov == "openrouter":
+            return self.OPENROUTER_TTS_BASE_URL or self.OPENROUTER_BASE_URL or "https://openrouter.ai/api/v1"
+        if prov in ("cheaperinference", "cheaper_inference"):
+            return self.CHEAPER_INFERENCE_BASE_URL or self.TTS_BASE_URL or "https://api.cheaperinference.com/v1"
+        if prov == "openai":
+            if self.OPENAI_TTS_BASE_URL and "cheaperinference" not in self.OPENAI_TTS_BASE_URL.lower():
+                return self.OPENAI_TTS_BASE_URL
+            if self.OPENAI_BASE_URL and "cheaperinference" not in self.OPENAI_BASE_URL.lower():
+                return self.OPENAI_BASE_URL
+            return "https://api.openai.com/v1"
+        return self.TTS_BASE_URL or ""
+
+    @property
+    def is_gemini_live_active(self) -> bool:
+        mode = getattr(self, "VOICE_MODE", "standard").lower().strip()
+        if mode == "gemini_live":
+            return bool(self.GEMINI_API_KEY)
+        if mode == "standard":
+            return False
+        enabled = getattr(self, "GEMINI_LIVE_ENABLED", False)
+        return (enabled is True or str(enabled).lower() == "true") and bool(self.GEMINI_API_KEY)
 
     @property
     def is_openrouter_tts(self) -> bool:
-        return "openrouter.ai" in self.effective_tts_base_url.lower()
+        return self.effective_tts_provider == "openrouter" or "openrouter.ai" in self.effective_tts_base_url.lower()
 
     @property
     def effective_tts_model(self) -> str:
-        if self.is_openrouter_tts:
-            # Guard against OpenAI-only "tts-1" model ID when routed to OpenRouter
-            if self.OPENROUTER_TTS_MODEL and self.OPENROUTER_TTS_MODEL not in ("tts-1", "openai/tts-1"):
+        prov = self.effective_tts_provider
+        if prov == "gemini":
+            if self.is_gemini_live_active:
+                return self.GEMINI_LIVE_MODEL or "gemini-3.8-live"
+            for cand in (self.TTS_MODEL, self.GEMINI_TTS_MODEL):
+                if cand and "gemini" in cand.lower() and "eleven" not in cand.lower() and "openai" not in cand.lower() and "live" not in cand.lower():
+                    return cand
+            if self.GEMINI_TTS_MODEL and "eleven" not in self.GEMINI_TTS_MODEL.lower() and "openai" not in self.GEMINI_TTS_MODEL.lower() and "live" not in self.GEMINI_TTS_MODEL.lower():
+                return self.GEMINI_TTS_MODEL
+            return "gemini-3.8-flash-lite-tts"
+        if prov == "openrouter":
+            if self.OPENROUTER_TTS_MODEL:
                 return self.OPENROUTER_TTS_MODEL
+            if self.TTS_MODEL and ("/" in self.TTS_MODEL or "eleven" in self.TTS_MODEL.lower() or "tts" in self.TTS_MODEL.lower()):
+                return self.TTS_MODEL
             return "elevenlabs/eleven-v4-turbo"
-        return self.TTS_MODEL or "tts-1"
+        if prov in ("cheaperinference", "cheaper_inference"):
+            if self.TTS_MODEL and ("gemini" in self.TTS_MODEL.lower() or "tts-1" in self.TTS_MODEL.lower()) and "live" not in self.TTS_MODEL.lower():
+                return self.TTS_MODEL
+            return "gemini-3.8-flash-lite-tts"
+        if prov == "openai":
+            if self.OPENAI_TTS_MODEL and "gemini" not in self.OPENAI_TTS_MODEL.lower() and "eleven" not in self.OPENAI_TTS_MODEL.lower():
+                return self.OPENAI_TTS_MODEL
+            if self.TTS_MODEL and "gemini" not in self.TTS_MODEL.lower() and "eleven" not in self.TTS_MODEL.lower():
+                return self.TTS_MODEL
+            return "tts-1"
+        return self.TTS_MODEL or "elevenlabs/eleven-v4-turbo"
 
     @property
     def effective_tts_voice(self) -> str:
-        if self.is_openrouter_tts:
-            if self.OPENROUTER_TTS_VOICE and self.OPENROUTER_TTS_VOICE != "alloy":
-                return self.OPENROUTER_TTS_VOICE
-            return "george"
-        return self.TTS_VOICE or "alloy"
-
-    @property
-    def effective_tts_hinglish_model(self) -> str:
-        return self.TTS_HINGLISH_MODEL or "eleven-multilingual-v2"
+        _, eff, _ = resolve_tts_voice(
+            provider=self.effective_tts_provider,
+            model=self.effective_tts_model,
+            language="en",
+            config=self
+        )
+        return eff
 
     @property
     def effective_tts_hinglish_voice(self) -> str:
-        return self.TTS_HINGLISH_VOICE or "q6lbiuyq6L1H58xIpLAN"
-
-    @property
-    def effective_stt_provider(self) -> str:
-        prov = (self.STT_PROVIDER or "gemini").lower().strip()
-        if prov == "gemini" and self.GEMINI_API_KEY:
-            return "gemini"
-        return "openai"
-
-    @property
-    def effective_tts_provider(self) -> str:
-        prov = (self.TTS_PROVIDER or "gemini").lower().strip()
-        if prov == "gemini" and self.GEMINI_API_KEY:
-            return "gemini"
-        return "openai"
+        return self.TTS_HINGLISH_VOICE or "rachel"
 
     def get_tts_voice(self, lang: str = "en") -> str:
         """Returns the appropriate voice for the detected language and active TTS provider."""
-        lang_code = (lang or "en").lower().strip()
-        provider = self.effective_tts_provider
+        _, eff, _ = resolve_tts_voice(
+            provider=self.effective_tts_provider,
+            model=self.effective_tts_model,
+            language=lang,
+            config=self
+        )
+        return eff
 
-        # Detect target language category
-        if any(h in lang_code for h in ("hi", "hin", "hinglish", "urdu")):
-            target_lang = "hi"
-        elif any(a in lang_code for a in ("ar", "ara", "arabic", "gulf", "qatari")):
-            target_lang = "ar"
-        else:
-            target_lang = "en"
-
-        if provider == "gemini":
-            if target_lang == "hi":
-                return self.GEMINI_TTS_VOICE_HI or "Puck"
-            elif target_lang == "ar":
-                return self.GEMINI_TTS_VOICE_AR or "Leda"
-            return self.GEMINI_TTS_VOICE_EN or self.GEMINI_TTS_DEFAULT_VOICE or "Kore"
-        else:
-            # Fallback for OpenAI / ElevenLabs provider
-            if target_lang == "hi":
-                return self.TTS_HINGLISH_VOICE or "zT03pEAEi0VHKciJODfn"
-            return self.effective_tts_voice
+    @property
+    def effective_voice_provider(self) -> str:
+        if self.VOICE_PROVIDER:
+            return self.VOICE_PROVIDER.lower().strip()
+        llm_p = self.effective_llm_provider
+        if llm_p in ("gemini", "cheaperinference", "cheaper_inference"):
+            return "gemini"
+        elif llm_p == "openrouter":
+            return "openrouter"
+        elif llm_p == "openai":
+            return "openai"
+        return self.effective_tts_provider or "gemini"
 
     @property
     def effective_llm_provider(self) -> str:
         prov = (self.LLM_PROVIDER or "gemini").lower().strip()
+        if prov in ("local", "ollama", "lmstudio", "llamacpp", "vllm"):
+            return "local"
         if prov == "gemini" and self.GEMINI_API_KEY:
             return "gemini"
-        return "openrouter" if self.OPENROUTER_API_KEY else "openai"
+        elif prov == "openai" and (self.OPENAI_API_KEY or self.LLM_API_KEY):
+            return "openai"
+        elif prov == "openrouter" and self.OPENROUTER_API_KEY:
+            return "openrouter"
+        elif prov in ("cheaper_inference", "cheaperinference") and (self.CHEAPER_INFERENCE_API_KEY or self.LLM_API_KEY):
+            return "cheaperinference"
+        # Fallback to configured keys
+        if self.GEMINI_API_KEY:
+            return "gemini"
+        if self.OPENAI_API_KEY:
+            return "openai"
+        if self.OPENROUTER_API_KEY:
+            return "openrouter"
+        if self.CHEAPER_INFERENCE_API_KEY:
+            return "cheaperinference"
+        return "cheaperinference" if prov in ("cheaper_inference", "cheaperinference") else prov
 
     @property
     def effective_llm_api_key(self) -> str:
-        if self.effective_llm_provider == "gemini":
+        prov = self.effective_llm_provider
+        if prov == "local":
+            return self.LOCAL_LLM_API_KEY or ""
+        elif prov == "gemini":
             return self.GEMINI_API_KEY
-        return self.OPENROUTER_API_KEY or self.LLM_API_KEY or self.CHEAPER_INFERENCE_API_KEY
+        elif prov == "openai":
+            if self.OPENAI_API_KEY:
+                return self.OPENAI_API_KEY
+            if self.LLM_API_KEY and self.LLM_API_KEY.startswith("sk-") and not self.LLM_API_KEY.startswith("sk-or-"):
+                return self.LLM_API_KEY
+            return ""
+        elif prov == "openrouter":
+            if self.OPENROUTER_API_KEY:
+                return self.OPENROUTER_API_KEY
+            if self.LLM_API_KEY and self.LLM_API_KEY.startswith("sk-or-"):
+                return self.LLM_API_KEY
+            return ""
+        elif prov in ("cheaperinference", "cheaper_inference"):
+            if self.CHEAPER_INFERENCE_API_KEY:
+                return self.CHEAPER_INFERENCE_API_KEY
+            if self.LLM_API_KEY and (self.LLM_API_KEY.startswith("ci_") or not self.LLM_API_KEY.startswith("sk-")):
+                return self.LLM_API_KEY
+            return ""
+        return self.LLM_API_KEY or self.OPENAI_API_KEY or self.OPENROUTER_API_KEY or self.CHEAPER_INFERENCE_API_KEY
 
     @property
     def effective_llm_base_url(self) -> str:
-        if self.OPENROUTER_API_KEY:
-            return self.OPENROUTER_BASE_URL
-        return self.LLM_BASE_URL or self.CHEAPER_INFERENCE_BASE_URL
+        prov = self.effective_llm_provider
+        if prov == "local":
+            return self.LOCAL_LLM_URL or "http://127.0.0.1:11434"
+        elif prov == "openrouter":
+            if self.OPENROUTER_BASE_URL:
+                return self.OPENROUTER_BASE_URL
+            if self.LLM_BASE_URL and "openrouter" in self.LLM_BASE_URL.lower():
+                return self.LLM_BASE_URL
+            return "https://openrouter.ai/api/v1"
+        elif prov in ("cheaperinference", "cheaper_inference"):
+            if self.CHEAPER_INFERENCE_BASE_URL:
+                return self.CHEAPER_INFERENCE_BASE_URL
+            if self.LLM_BASE_URL and "cheaperinference" in self.LLM_BASE_URL.lower():
+                return self.LLM_BASE_URL
+            return "https://api.cheaperinference.com/v1"
+        elif prov == "openai":
+            if self.OPENAI_BASE_URL and "cheaperinference" not in self.OPENAI_BASE_URL.lower() and "openrouter" not in self.OPENAI_BASE_URL.lower():
+                return self.OPENAI_BASE_URL
+            if self.LLM_BASE_URL and "cheaperinference" not in self.LLM_BASE_URL.lower() and "openrouter" not in self.LLM_BASE_URL.lower():
+                return self.LLM_BASE_URL
+            return "https://api.openai.com/v1"
+        return self.LLM_BASE_URL or ""
 
     @property
     def effective_chat_model(self) -> str:
-        if self.effective_llm_provider == "gemini":
-            return self.GEMINI_CHAT_MODEL or "gemini-3.1-flash-lite"
-        if "cheaperinference" in self.effective_llm_base_url.lower():
-            return self.LLM_CHAT_MODEL or "gpt-4o-mini"
-        return self.OPENROUTER_CHAT_MODEL or "meta-llama/llama-3.1-8b-instruct"
+        prov = self.effective_llm_provider
+        if prov == "local":
+            return self.LOCAL_LLM_MODEL or self.LLM_CHAT_MODEL or "qwen3.5:4b"
+        if prov == "gemini":
+            if self.is_gemini_live_active:
+                return self.GEMINI_LIVE_MODEL or "gemini-3.8-live"
+            for cand in (self.GEMINI_CHAT_MODEL, self.LLM_CHAT_MODEL):
+                if cand and ("gemini" in cand.lower() or "gemma" in cand.lower()):
+                    return cand
+            return "gemini-3.1-flash-lite"
+        if prov in ("cheaperinference", "cheaper_inference"):
+            for cand in (self.CHEAPER_INFERENCE_MODEL, self.LLM_CHAT_MODEL):
+                if cand and not cand.startswith("openai/") and not cand.startswith("anthropic/") and "eleven" not in cand.lower() and "whisper" not in cand.lower() and "tts" not in cand.lower():
+                    return cand
+            return "deepseek-v4-flash-0731"
+        if prov == "openai":
+            for cand in (self.OPENAI_CHAT_MODEL, self.LLM_CHAT_MODEL):
+                if cand and ("gpt-" in cand.lower() or "o1" in cand.lower() or "o3" in cand.lower() or "chatgpt" in cand.lower()):
+                    return cand.replace("openai/", "") if cand.startswith("openai/") else cand
+            return "gpt-4o-mini"
+        if prov == "openrouter":
+            for cand in (self.OPENROUTER_CHAT_MODEL, self.LLM_CHAT_MODEL):
+                if cand and "/" in cand:
+                    return cand
+            return "openai/gpt-4o-mini"
+        return self.LLM_CHAT_MODEL or "gpt-4o-mini"
 
     @property
     def effective_fast_model(self) -> str:
-        if self.effective_llm_provider == "gemini":
+        prov = self.effective_llm_provider
+        if prov == "local":
+            return self.LOCAL_LLM_MODEL or self.LLM_FAST_MODEL or "qwen3.5:4b"
+        if prov == "gemini":
             return self.GEMINI_FAST_MODEL or "gemini-3.1-flash-lite"
-        if "cheaperinference" in self.effective_llm_base_url.lower():
-            return self.LLM_FAST_MODEL or "gpt-4o-mini"
-        return self.OPENROUTER_FAST_MODEL or "meta-llama/llama-3.1-8b-instruct"
+        if prov in ("cheaperinference", "cheaper_inference"):
+            for cand in (self.LLM_FAST_MODEL, self.CHEAPER_INFERENCE_MODEL, self.LLM_CHAT_MODEL):
+                if cand and not cand.startswith("openai/") and not cand.startswith("anthropic/") and "eleven" not in cand.lower() and "tts" not in cand.lower():
+                    return cand
+            return "gemini-3.1-flash-lite"
+        if prov == "openai":
+            return self.OPENAI_FAST_MODEL or self.LLM_FAST_MODEL or "gpt-4o-mini"
+        if prov == "openrouter":
+            return self.OPENROUTER_FAST_MODEL or "openai/gpt-4o-mini"
+        return self.LLM_FAST_MODEL or "gpt-4o-mini"
+
+    @property
+    def effective_embedding_provider(self) -> str:
+        prov = (self.EMBEDDING_PROVIDER or "local").lower().strip()
+        if prov in ("local", "fastembed"):
+            return "local"
+        if prov == "gemini" and self.GEMINI_API_KEY:
+            return "gemini"
+        if prov == "openai" and (self.OPENAI_API_KEY or self.EMBEDDING_API_KEY):
+            return "openai"
+        return "local"
 
     @property
     def effective_embedding_api_key(self) -> str:
-        return self.OPENROUTER_API_KEY or self.EMBEDDING_API_KEY or self.CHEAPER_INFERENCE_API_KEY
+        prov = self.effective_embedding_provider
+        if prov == "gemini":
+            return self.GEMINI_API_KEY
+        if prov == "openai":
+            return self.OPENAI_API_KEY or self.EMBEDDING_API_KEY or self.OPENROUTER_API_KEY
+        return self.EMBEDDING_API_KEY
 
     @property
     def effective_embedding_base_url(self) -> str:
-        if self.OPENROUTER_API_KEY:
-            return self.OPENROUTER_BASE_URL
-        return self.EMBEDDING_BASE_URL or self.CHEAPER_INFERENCE_BASE_URL
+        if self.EMBEDDING_BASE_URL:
+            return self.EMBEDDING_BASE_URL
+        prov = self.effective_embedding_provider
+        if prov == "openai":
+            return self.OPENAI_BASE_URL
+        return ""
 
     @property
     def effective_embedding_model(self) -> str:
-        # Local offline FastEmbed BGE is active in qdrant_client; guard against legacy remote OpenAI embedding names in .env
-        if self.EMBEDDING_MODEL and "text-embedding-" not in self.EMBEDDING_MODEL.lower():
-            return self.EMBEDDING_MODEL
+        prov = self.effective_embedding_provider
+        if prov == "local":
+            return "BAAI/bge-small-en-v1.5"
+        if prov == "gemini":
+            return "text-embedding-004"
+        if prov == "openai":
+            return self.EMBEDDING_MODEL or "text-embedding-3-small"
         return "BAAI/bge-small-en-v1.5"
 
     # LiveKit configuration
@@ -228,10 +707,76 @@ class Settings(BaseSettings):
     # Embedded Qdrant local storage configuration
     QDRANT_STORAGE_PATH: str = "./qdrant_storage"
     QDRANT_COLLECTION_NAME: str = "enterprise_kb"
-    FALLBACK_SCORE_THRESHOLD: float = 0.55
+    FALLBACK_SCORE_THRESHOLD: float = 0.30
+    RERANKER_GATE_THRESHOLD: float = 0.28
+    RERANKER_CHUNK_FLOOR: float = 0.15
     FALLBACK_STRICT_RESPONSE: str = (
         "I'm sorry, but I couldn't find specific information regarding that in my knowledge base."
     )
+
+    # FastEmbed & Cross-Encoder cache configuration
+    FASTEMBED_CACHE_DIR: Path = PROJECT_ROOT / ".models_cache" / "fastembed"
+    OFFLINE_MODELS_ONLY: bool = False
+    ENABLE_RERANKER: bool = False
+
+    # Conversational Turn & Noise Filtering Feature Toggles (Hot-Reloadable)
+    ENABLE_GATE1_NOISE_FILTER: bool = True
+    ENABLE_GATE2_SOCIAL_FASTPATH: bool = True
+    ENABLE_SEMANTIC_SOCIAL_ROUTER: bool = True
+    SEMANTIC_ROUTER_THRESHOLD: float = 0.78
+
+    # Agent Identity, Personality, & Custom Behavior Instructions
+    AGENT_NAME: str = "VoiceRag Assistant"
+    AGENT_DESCRIPTION: str = "Enterprise multilingual voice & RAG assistant"
+    SPEAKING_STYLE: str = "friendly"  # friendly, professional, formal, casual, enthusiastic, custom
+    AGENT_BEHAVIOR_INSTRUCTIONS: str = ""
+    AGENT_GREETING: str = "Hello! How can I help you today?"
+    CUSTOM_SYSTEM_PROMPT: str = ""
+
+    def get_agent_persona_prompt(self) -> str:
+        name = (self.AGENT_NAME or "VoiceRag Assistant").strip()
+        desc = f" ({self.AGENT_DESCRIPTION.strip()})" if self.AGENT_DESCRIPTION and self.AGENT_DESCRIPTION.strip() else ""
+
+        style_map = {
+            "friendly": "friendly, warm, conversational, and approachable",
+            "professional": "professional, courteous, composed, and efficient",
+            "formal": "formal, respectful, precise, and articulate",
+            "casual": "casual, relaxed, easygoing, and relatable",
+            "enthusiastic": "enthusiastic, energetic, encouraging, and upbeat",
+        }
+        style_key = (self.SPEAKING_STYLE or "friendly").strip().lower()
+        style_desc = style_map.get(style_key, self.SPEAKING_STYLE or "friendly, warm, and helpful")
+
+        persona = f"You are {name}{desc}, an AI voice assistant. Your speaking style is {style_desc}. You speak naturally like a helpful colleague on a phone call."
+        if self.AGENT_BEHAVIOR_INSTRUCTIONS and self.AGENT_BEHAVIOR_INSTRUCTIONS.strip():
+            persona += f"\n\nSPECIAL BEHAVIOR INSTRUCTIONS:\n{self.AGENT_BEHAVIOR_INSTRUCTIONS.strip()}"
+        if self.CUSTOM_SYSTEM_PROMPT and self.CUSTOM_SYSTEM_PROMPT.strip():
+            persona += f"\n\nCUSTOM AGENT INSTRUCTIONS:\n{self.CUSTOM_SYSTEM_PROMPT.strip()}"
+        return persona
+
+    # Silero VAD Runtime Parameters (Requires Worker Restart)
+    SILERO_VAD_MIN_SPEECH_DURATION: float = 0.12
+    SILERO_VAD_ACTIVATION_THRESHOLD: float = 0.60
+    SILERO_VAD_DEACTIVATION_THRESHOLD: float = 0.45
+
+    def resolve_tts_voice(
+        self,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        language: str = "en",
+        config: Optional[Any] = None,
+        *,
+        requested_voice: Optional[str] = None,
+        **kwargs
+    ) -> Tuple[str, str, bool]:
+        return resolve_tts_voice(
+            provider=provider or self.effective_tts_provider,
+            model=model or self.effective_tts_model,
+            language=language,
+            config=config or self,
+            requested_voice=requested_voice,
+            **kwargs
+        )
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -240,3 +785,21 @@ class Settings(BaseSettings):
     )
 
 settings = Settings()
+
+
+def get_voice_display_name(provider: str, voice_id: str) -> str:
+    """Returns human-friendly voice name (e.g. Kore, Puck, George, Rachel)."""
+    try:
+        from app.core.registry import registry
+        for v in registry.get_voices(provider):
+            if v.id.lower() == str(voice_id).lower():
+                return v.name.split(" (")[0] if " (" in v.name else v.name
+    except Exception:
+        pass
+    vid = str(voice_id).lower().strip()
+    if vid in ("21m00tcm4tlvdq8ikwam", "rachel"):
+        return "Rachel"
+    if vid in ("jbfqncbsd6rmkjvdrzzb", "george"):
+        return "George"
+    return voice_id or ""
+

@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import Link from "next/link";
 import {
   FileText,
   Plus,
@@ -12,6 +13,8 @@ import {
   AlertCircle,
   Layers,
   Trash2,
+  BarChart3,
+  Settings,
 } from "lucide-react";
 import { DocumentInfo, SessionInfo } from "@/hooks/useChatSession";
 
@@ -167,6 +170,30 @@ export function Sidebar({
             ))
           )}
         </div>
+      </div>
+
+      {/* Navigation Links */}
+      <div className="border-t border-slate-800/80 pt-2 space-y-1.5">
+        <Link
+          href="/analytics"
+          className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-slate-950/60 hover:bg-slate-800/60 border border-slate-800/80 text-slate-300 hover:text-white transition text-xs group"
+        >
+          <div className="flex items-center gap-2">
+            <BarChart3 className="w-3.5 h-3.5 text-emerald-400 group-hover:scale-110 transition" />
+            <span className="font-medium">Usage & Cost Analytics</span>
+          </div>
+          <span className="text-[10px] text-emerald-400 font-mono">&rarr;</span>
+        </Link>
+        <Link
+          href="/settings"
+          className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-slate-950/60 hover:bg-slate-800/60 border border-slate-800/80 text-slate-300 hover:text-white transition text-xs group"
+        >
+          <div className="flex items-center gap-2">
+            <Settings className="w-3.5 h-3.5 text-indigo-400 group-hover:rotate-45 transition duration-300" />
+            <span className="font-medium">Settings & System</span>
+          </div>
+          <span className="text-[10px] text-indigo-400 font-mono">&rarr;</span>
+        </Link>
       </div>
     </aside>
   );

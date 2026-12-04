@@ -1,0 +1,682 @@
+import os
+import re
+import shutil
+import logging
+from typing import Dict, Any, Optional, List
+from fastapi import APIRouter, HTTPException, status
+from pydantic import BaseModel, Field
+from dotenv import dotenv_values
+from app.config import settings
+
+logger = logging.getLogger("api_settings")
+router = APIRouter(prefix="/api/settings", tags=["Settings"])
+
+ENV_FILE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env"))
+
+SECRET_KEYS = {
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "CHEAPER_INFERENCE_API_KEY",
+    "STT_API_KEY",
+    "TTS_API_KEY",
+    "LLM_API_KEY",
+    "EMBEDDING_API_KEY",
+    "LIVEKIT_API_SECRET",
+    "LIVEKIT_API_KEY",
+    "LOCAL_LLM_API_KEY",
+    "api_key"
+}
+
+CATEGORIES = {
+    "providers": {
+        "title": "Core Provider Selection",
+        "description": "Primary providers for STT, TTS, Voice, and LLM orchestration",
+        "keys": ["LLM_PROVIDER", "STT_PROVIDER", "TTS_PROVIDER", "VOICE_PROVIDER", "EMBEDDING_PROVIDER", "ROUTING_MODE"]
+    },
+    "gemini": {
+        "title": "Google Gemini Configuration",
+        "description": "API keys and model configurations for Google Gemini",
+        "keys": [
+            "GEMINI_API_KEY",
+            "GEMINI_CHAT_MODEL",
+            "GEMINI_FAST_MODEL",
+            "GEMINI_STT_MODEL",
+            "GEMINI_TTS_MODEL"
+        ]
+    },
+    "gemini_voices": {
+        "title": "Gemini Multilingual Voice Mapping",
+        "description": "Prebuilt voices for Gemini TTS per language",
+        "keys": [
+            "GEMINI_TTS_VOICE_EN",
+            "GEMINI_TTS_VOICE_HI",
+            "GEMINI_TTS_VOICE_AR",
+            "GEMINI_TTS_DEFAULT_VOICE"
+        ]
+    },
+    "gemini_live": {
+        "title": "Google Gemini Multimodal Live API",
+        "description": "Real-time bidirectional WebSocket audio streaming and live reasoning engine",
+        "keys": [
+            "VOICE_MODE",
+            "GEMINI_LIVE_MODEL",
+            "GEMINI_LIVE_VOICE",
+            "GEMINI_LIVE_THINKING_LEVEL",
+            "GEMINI_LIVE_SYSTEM_INSTRUCTION",
+            "GEMINI_LIVE_ENABLED"
+        ]
+    },
+    "openrouter": {
+        "title": "OpenRouter Configuration",
+        "description": "Upstream OpenRouter API routing and model fallbacks",
+        "keys": [
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_BASE_URL",
+            "OPENROUTER_CHAT_MODEL",
+            "OPENROUTER_FAST_MODEL",
+            "OPENROUTER_EMBEDDING_MODEL",
+            "OPENROUTER_STT_BASE_URL",
+            "OPENROUTER_STT_MODEL",
+            "OPENROUTER_TTS_BASE_URL",
+            "OPENROUTER_TTS_MODEL",
+            "OPENROUTER_TTS_VOICE"
+        ]
+    },
+    "cheaper_inference": {
+        "title": "CheaperInference Cascade",
+        "description": "Alternative low-latency inference provider settings",
+        "keys": [
+            "CHEAPER_INFERENCE_API_KEY",
+            "CHEAPER_INFERENCE_BASE_URL",
+            "CHEAPER_INFERENCE_MODEL"
+        ]
+    },
+    "stt_tts_overrides": {
+        "title": "STT / TTS Custom Overrides",
+        "description": "Direct OpenAI-compatible STT and TTS endpoint overrides",
+        "keys": [
+            "STT_API_KEY",
+            "STT_BASE_URL",
+            "STT_MODEL",
+            "TTS_API_KEY",
+            "TTS_BASE_URL",
+            "TTS_MODEL",
+            "TTS_VOICE",
+            "TTS_VOICE_EN",
+            "TTS_VOICE_HI",
+            "TTS_VOICE_AR",
+            "TTS_HINGLISH_MODEL",
+            "TTS_HINGLISH_VOICE"
+        ]
+    },
+    "llm_embedding_overrides": {
+        "title": "LLM & Embedding Overrides",
+        "description": "Direct OpenAI-compatible LLM and Embedding endpoints",
+        "keys": [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_CHAT_MODEL",
+            "OPENAI_FAST_MODEL",
+            "LLM_API_KEY",
+            "LLM_BASE_URL",
+            "LLM_CHAT_MODEL",
+            "LLM_FAST_MODEL",
+            "EMBEDDING_API_KEY",
+            "EMBEDDING_BASE_URL",
+            "EMBEDDING_MODEL"
+        ]
+    },
+    "livekit": {
+        "title": "LiveKit WebRTC Settings",
+        "description": "LiveKit server connection and authentication credentials",
+        "keys": [
+            "LIVEKIT_URL",
+            "LIVEKIT_API_KEY",
+            "LIVEKIT_API_SECRET"
+        ]
+    },
+    "agent": {
+        "title": "Agent Identity, Personality & Instructions",
+        "description": "Custom agent persona, speaking style, behavior instructions, greeting, and system prompt",
+        "keys": [
+            "AGENT_NAME",
+            "AGENT_DESCRIPTION",
+            "SPEAKING_STYLE",
+            "AGENT_BEHAVIOR_INSTRUCTIONS",
+            "AGENT_GREETING",
+            "CUSTOM_SYSTEM_PROMPT"
+        ]
+    },
+    "qdrant_rag": {
+        "title": "Qdrant Vector DB & RAG Strictness",
+        "description": "Embedded vector database paths and retrieval fallback thresholds",
+        "keys": [
+            "QDRANT_STORAGE_PATH",
+            "QDRANT_COLLECTION_NAME",
+            "FALLBACK_SCORE_THRESHOLD",
+            "FALLBACK_STRICT_RESPONSE"
+        ]
+    },
+    "local_llm": {
+        "title": "Local LLM Server (Ollama / LM Studio)",
+        "description": "On-device private inference runtime and thinking controls",
+        "keys": [
+            "LOCAL_LLM_URL",
+            "LOCAL_LLM_API_KEY",
+            "LOCAL_LLM_MODEL",
+            "LOCAL_CHAT_RUNTIME",
+            "LOCAL_DISABLE_THINKING",
+            "LOCAL_SCRUB_THINK_TAGS",
+            "LOCAL_MAX_TOKENS",
+            "LOCAL_NUM_CTX"
+        ]
+    },
+    "offline_rag": {
+        "title": "Offline RAG Pipeline",
+        "description": "Local embedding model, reranker, and vector store",
+        "keys": [
+            "OFFLINE_EMBED_MODEL",
+            "OFFLINE_RERANK_ENABLED",
+            "OFFLINE_RERANK_MODEL",
+            "OFFLINE_RERANK_THRESHOLD",
+            "OFFLINE_QDRANT_PATH"
+        ]
+    }
+}
+
+
+def mask_secret(value: str) -> str:
+    """Mask sensitive keys: show prefix and last 4 chars, mask middle with asterisks."""
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "********"
+    prefix_len = min(6, len(value) // 3)
+    suffix_len = 4
+    return f"{value[:prefix_len]}...{value[-suffix_len:]}"
+
+
+def is_masked_or_sentinel(value: str) -> bool:
+    """Check if the value is a masked placeholder, sentinel, or asterisks."""
+    if not value:
+        return False
+    v = value.strip()
+    if re.fullmatch(r"\*+", v):
+        return True
+    if "..." in v and ("*" in v or len(v) < 16):
+        return True
+    return False
+
+
+def load_env_raw() -> Dict[str, str]:
+    """Load key-value pairs directly from .env file, fallback to os.environ / config.settings."""
+    if os.path.exists(ENV_FILE_PATH):
+        try:
+            return dotenv_values(ENV_FILE_PATH)
+        except Exception as e:
+            logger.warning(f"Failed to read .env with dotenv_values: {e}")
+    return {}
+
+
+def get_current_setting(key: str, env_dict: Dict[str, str]) -> str:
+    """Get the current setting value checking env file, environment, or settings object."""
+    if key in env_dict and env_dict[key] is not None:
+        return str(env_dict[key])
+    env_val = os.getenv(key)
+    if env_val is not None:
+        return str(env_val)
+    if hasattr(settings, key):
+        return str(getattr(settings, key))
+    return ""
+
+
+def write_env_safely(updates: Dict[str, str]) -> None:
+    """
+    Safely update keys in the .env file while preserving comments, blank lines,
+    ordering, and formatting. Creates a temporary atomic file before replacing.
+    """
+    lines: List[str] = []
+    if os.path.exists(ENV_FILE_PATH):
+        with open(ENV_FILE_PATH, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+    updated_keys = set()
+    new_lines = []
+
+    # Regex matching variable assignment: optional export, KEY = VALUE
+    var_pattern = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_0-9]+)\s*=\s*(.*)$")
+
+    for line in lines:
+        match = var_pattern.match(line)
+        if match:
+            prefix = match.group(1)
+            var_name = match.group(2)
+            if var_name in updates:
+                new_val = str(updates[var_name])
+                # Preserve newline
+                new_lines.append(f"{prefix}{var_name}={new_val}\n")
+                updated_keys.add(var_name)
+                continue
+        new_lines.append(line)
+
+    # Any new keys that weren't present in the existing file
+    missing_keys = [k for k in updates.keys() if k not in updated_keys]
+    if missing_keys:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+        new_lines.append("\n# Custom / Appended Settings\n")
+        for k in missing_keys:
+            new_lines.append(f"{k}={updates[k]}\n")
+
+    # Atomic write via temp file
+    temp_path = f"{ENV_FILE_PATH}.tmp"
+    backup_path = f"{ENV_FILE_PATH}.bak"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.writelines(new_lines)
+
+        # Create backup of current .env if it exists
+        if os.path.exists(ENV_FILE_PATH):
+            shutil.copy2(ENV_FILE_PATH, backup_path)
+
+        os.replace(temp_path, ENV_FILE_PATH)
+        logger.info(f"Successfully updated {len(updates)} keys in {ENV_FILE_PATH}")
+    except Exception as e:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        logger.error(f"Failed to write to .env safely: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update environment file: {str(e)}"
+        )
+
+
+CONFIG_VERSION_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".config_version.json"))
+
+
+def write_config_version_atomic(updated_keys: List[str]) -> None:
+    """Writes an atomic timestamp/version payload to .config_version.json in the project root."""
+    import json
+    import time
+    version = int(time.time() * 1000)
+    payload = {
+        "version": version,
+        "timestamp": time.time(),
+        "updated_keys": updated_keys,
+        "providers": {
+            "stt": settings.effective_stt_provider,
+            "tts": settings.effective_tts_provider,
+            "voice": settings.effective_voice_provider,
+            "llm": settings.effective_llm_provider,
+            "embedding": getattr(settings, "effective_embedding_provider", "local"),
+            "local_llm": {
+                "url": settings.LOCAL_LLM_URL,
+                "model": settings.LOCAL_LLM_MODEL,
+                "runtime": settings.LOCAL_CHAT_RUNTIME,
+                "disable_thinking": settings.LOCAL_DISABLE_THINKING,
+            }
+        }
+    }
+    tmp_path = f"{CONFIG_VERSION_FILE}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, CONFIG_VERSION_FILE)
+        logger.info(f"[ConfigSync] Wrote version {version} to {CONFIG_VERSION_FILE}")
+    except Exception as e:
+        logger.warning(f"[ConfigSync] Failed to write .config_version.json: {e}")
+
+
+# --- Pydantic Models ---
+
+class SettingItem(BaseModel):
+    key: str
+    value: str
+    is_secret: bool
+    is_set: bool
+    masked_value: Optional[str] = None
+
+
+class CategoryGroup(BaseModel):
+    category_id: str
+    title: str
+    description: str
+    settings: List[SettingItem]
+
+
+class SettingsResponse(BaseModel):
+    categories: List[CategoryGroup]
+    effective: Dict[str, Any]
+
+
+class SettingsUpdateRequest(BaseModel):
+    settings: Dict[str, str] = Field(
+        ...,
+        description="Key-value pairs to update in .env. Masked values or asterisks are ignored."
+    )
+    confirm_migration: bool = Field(
+        default=False,
+        description="Explicit confirmation flag for embedding model/dimension migrations."
+    )
+
+
+class SettingsUpdateResponse(BaseModel):
+    status: str
+    updated_keys: List[str]
+    ignored_keys: List[str]
+    message: str
+
+
+# --- Endpoints ---
+
+@router.get("", response_model=SettingsResponse)
+async def get_settings():
+    """
+    Retrieve all current environment settings structured into the 9 categories.
+    Sensitive keys are masked. Includes effective runtime properties.
+    """
+    env_dict = load_env_raw()
+    result_categories = []
+
+    for cat_id, cat_info in CATEGORIES.items():
+        items = []
+        for key in cat_info["keys"]:
+            raw_val = get_current_setting(key, env_dict)
+            is_sec = key in SECRET_KEYS
+            is_set = bool(raw_val and raw_val.strip())
+            masked = mask_secret(raw_val) if is_sec else None
+
+            items.append(SettingItem(
+                key=key,
+                value=masked if is_sec else raw_val,
+                is_secret=is_sec,
+                is_set=is_set,
+                masked_value=masked
+            ))
+
+        result_categories.append(CategoryGroup(
+            category_id=cat_id,
+            title=cat_info["title"],
+            description=cat_info["description"],
+            settings=items
+        ))
+
+    effective_dict = {
+        "effective_stt_provider": settings.effective_stt_provider,
+        "effective_tts_provider": settings.effective_tts_provider,
+        "effective_voice_provider": settings.effective_voice_provider,
+        "effective_llm_provider": settings.effective_llm_provider,
+        "effective_chat_model": settings.effective_chat_model,
+        "effective_fast_model": settings.effective_fast_model,
+        "effective_stt_model": settings.effective_stt_model,
+        "effective_tts_model": settings.effective_tts_model,
+        "effective_tts_voice_en": settings.get_tts_voice("en"),
+        "effective_tts_voice_hi": settings.get_tts_voice("hi"),
+        "effective_tts_voice_ar": settings.get_tts_voice("ar"),
+        "effective_embedding_provider": getattr(settings, "effective_embedding_provider", "local"),
+        "effective_embedding_model": settings.effective_embedding_model,
+        "local_llm_url": settings.LOCAL_LLM_URL,
+        "local_llm_model": settings.LOCAL_LLM_MODEL,
+        "local_chat_runtime": settings.LOCAL_CHAT_RUNTIME,
+        "local_disable_thinking": settings.LOCAL_DISABLE_THINKING,
+        "local_scrub_think_tags": settings.LOCAL_SCRUB_THINK_TAGS,
+        "local_max_tokens": settings.LOCAL_MAX_TOKENS,
+        "local_num_ctx": settings.LOCAL_NUM_CTX,
+        "offline_embed_model": settings.OFFLINE_EMBED_MODEL,
+        "offline_rerank_enabled": settings.OFFLINE_RERANK_ENABLED,
+        "offline_rerank_model": settings.OFFLINE_RERANK_MODEL,
+        "offline_rerank_threshold": settings.OFFLINE_RERANK_THRESHOLD,
+        "offline_qdrant_path": settings.OFFLINE_QDRANT_PATH,
+        "routing_mode": getattr(settings, "ROUTING_MODE", "smart_router"),
+        "livekit_url": settings.LIVEKIT_URL,
+        "qdrant_storage_path": settings.QDRANT_STORAGE_PATH,
+        "qdrant_collection_name": settings.QDRANT_COLLECTION_NAME,
+        "fallback_score_threshold": settings.FALLBACK_SCORE_THRESHOLD,
+        "agent_name": getattr(settings, "AGENT_NAME", "VoiceRag Assistant"),
+        "agent_description": getattr(settings, "AGENT_DESCRIPTION", ""),
+        "speaking_style": getattr(settings, "SPEAKING_STYLE", "professional"),
+        "agent_behavior_instructions": getattr(settings, "AGENT_BEHAVIOR_INSTRUCTIONS", ""),
+        "agent_greeting": getattr(settings, "AGENT_GREETING", "Hello! How can I help you today?"),
+        "custom_system_prompt": getattr(settings, "CUSTOM_SYSTEM_PROMPT", ""),
+        "voice_mode": getattr(settings, "VOICE_MODE", "standard"),
+        "gemini_live_model": getattr(settings, "GEMINI_LIVE_MODEL", "gemini-3.8-live"),
+        "gemini_live_voice": getattr(settings, "GEMINI_LIVE_VOICE", "Charon"),
+        "gemini_live_thinking_level": getattr(settings, "GEMINI_LIVE_THINKING_LEVEL", "LOW"),
+        "gemini_live_system_instruction": getattr(settings, "GEMINI_LIVE_SYSTEM_INSTRUCTION", ""),
+        "gemini_live_enabled": getattr(settings, "VOICE_MODE", "standard").lower() == "gemini_live" or getattr(settings, "GEMINI_LIVE_ENABLED", False) is True,
+    }
+
+    return SettingsResponse(
+        categories=result_categories,
+        effective=effective_dict
+    )
+
+
+@router.post("", response_model=SettingsUpdateResponse)
+async def update_settings(payload: SettingsUpdateRequest):
+    """
+    Safely update environment settings in the .env file.
+    Preserves comments, ordering, and existing file structure.
+    Masked strings, placeholders, or unchanged asterisks are discarded to prevent overwriting secrets.
+    """
+    env_dict = load_env_raw()
+
+    # Embedding dimension mismatch inspection & migration guard
+    new_emb_model = payload.settings.get("EMBEDDING_MODEL")
+    new_emb_prov = payload.settings.get("EMBEDDING_PROVIDER")
+    if new_emb_model or new_emb_prov:
+        from app.core.qdrant_client import get_active_collection_info, resolve_embedding_specs
+        coll_info = await get_active_collection_info()
+        current_dim = coll_info.get("dense_dim", 384)
+        current_model = settings.effective_embedding_model
+
+        target_model = new_emb_model or current_model
+        target_prov = new_emb_prov or getattr(settings, "effective_embedding_provider", "local")
+        _, target_dim, _ = resolve_embedding_specs(target_model, target_prov)
+
+        if current_dim != target_dim and not payload.confirm_migration:
+            # Fetch total indexed documents from SQLite
+            doc_count = coll_info.get("points_count", 0)
+            try:
+                from app.core.database import list_documents
+                docs = await list_documents()
+                doc_count = len(docs)
+            except Exception:
+                pass
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "migration_required": True,
+                    "current_model": current_model,
+                    "current_dim": current_dim,
+                    "target_model": target_model,
+                    "target_dim": target_dim,
+                    "document_count": doc_count,
+                    "message": f"Embedding change requires migrating knowledge base ({current_dim}d -> {target_dim}d). Confirm migration to proceed."
+                }
+            )
+
+    to_update: Dict[str, str] = {}
+    ignored_keys: List[str] = []
+
+    for key, value in payload.settings.items():
+        clean_val = str(value).strip() if value is not None else ""
+
+        # Check if secret and masked/sentinel
+        if key in SECRET_KEYS:
+            if is_masked_or_sentinel(clean_val):
+                ignored_keys.append(key)
+                continue
+            # If unchanged from current masked representation
+            current_raw = get_current_setting(key, env_dict)
+            if clean_val == mask_secret(current_raw):
+                ignored_keys.append(key)
+                continue
+
+        # If value matches what's currently in .env, ignore write
+        current_env_val = env_dict.get(key, "")
+        if clean_val == current_env_val:
+            ignored_keys.append(key)
+            continue
+
+        to_update[key] = clean_val
+        # Also update in-memory os.environ so current process sees it immediately
+        os.environ[key] = clean_val
+        if hasattr(settings, key):
+            try:
+                # Type cast if field exists in Settings
+                field_type = type(getattr(settings, key))
+                setattr(settings, key, field_type(clean_val))
+            except Exception:
+                setattr(settings, key, clean_val)
+
+    if to_update:
+        write_env_safely(to_update)
+        write_config_version_atomic(list(to_update.keys()))
+        try:
+            from app.api.discovery import clear_model_cache
+            clear_model_cache()
+        except Exception:
+            pass
+
+    return SettingsUpdateResponse(
+        status="success",
+        updated_keys=list(to_update.keys()),
+        ignored_keys=ignored_keys,
+        message=f"Updated {len(to_update)} environment settings successfully."
+    )
+
+
+@router.post("/test")
+async def test_connection(payload: Dict[str, Any]):
+    """Compatibility bridge for connection testing from settings UI."""
+    from app.api.discovery import ConnectionTestRequest, test_provider_connection
+    req = ConnectionTestRequest(**payload)
+    return await test_provider_connection(req)
+
+
+class AgentSettingsPayload(BaseModel):
+    agent_name: Optional[str] = "Apex"
+    agent_description: Optional[str] = "an enterprise AI voice assistant"
+    speaking_style: Optional[str] = "Friendly"
+    agent_behavior_instructions: Optional[str] = ""
+    agent_greeting: Optional[str] = "Hello! How can I help you today?"
+    custom_system_prompt: Optional[str] = ""
+
+
+@router.get("/agent")
+async def get_agent_settings():
+    """Returns the current agent identity, personality, greeting, and custom system prompt."""
+    return {
+        "agent_name": getattr(settings, "AGENT_NAME", "Apex"),
+        "agent_description": getattr(settings, "AGENT_DESCRIPTION", "an enterprise AI voice assistant"),
+        "speaking_style": getattr(settings, "SPEAKING_STYLE", "Friendly"),
+        "agent_behavior_instructions": getattr(settings, "AGENT_BEHAVIOR_INSTRUCTIONS", ""),
+        "agent_greeting": getattr(settings, "AGENT_GREETING", "Hello! How can I help you today?"),
+        "custom_system_prompt": getattr(settings, "CUSTOM_SYSTEM_PROMPT", ""),
+    }
+
+
+@router.post("/agent")
+async def update_agent_settings(payload: AgentSettingsPayload):
+    """Updates agent identity, speaking style, behavior instructions, and custom prompt."""
+    updates = {
+        "AGENT_NAME": (payload.agent_name or "Apex").strip(),
+        "AGENT_DESCRIPTION": (payload.agent_description or "").strip(),
+        "SPEAKING_STYLE": (payload.speaking_style or "Friendly").strip(),
+        "AGENT_BEHAVIOR_INSTRUCTIONS": (payload.agent_behavior_instructions or "").strip(),
+        "AGENT_GREETING": (payload.agent_greeting or "Hello! How can I help you today?").strip(),
+        "CUSTOM_SYSTEM_PROMPT": (payload.custom_system_prompt or "").strip(),
+    }
+    for k, v in updates.items():
+        os.environ[k] = v
+        if hasattr(settings, k):
+            setattr(settings, k, v)
+    write_env_safely(updates)
+    write_config_version_atomic(list(updates.keys()))
+    return {
+        "status": "success",
+        "settings": updates,
+        "message": "Agent personality, style, and instructions saved successfully."
+    }
+
+
+@router.post("/agent/reset")
+async def reset_agent_settings():
+    """Resets agent identity and instructions to factory defaults."""
+    defaults = {
+        "AGENT_NAME": "Apex",
+        "AGENT_DESCRIPTION": "an enterprise AI voice assistant",
+        "SPEAKING_STYLE": "Friendly",
+        "AGENT_BEHAVIOR_INSTRUCTIONS": "",
+        "AGENT_GREETING": "Hello! How can I help you today?",
+        "CUSTOM_SYSTEM_PROMPT": "",
+    }
+    for k, v in defaults.items():
+        os.environ[k] = v
+        if hasattr(settings, k):
+            setattr(settings, k, v)
+    write_env_safely(defaults)
+    write_config_version_atomic(list(defaults.keys()))
+    return {
+        "status": "success",
+        "settings": defaults,
+        "message": "Agent personality and instructions reset to factory defaults."
+    }
+
+
+@router.post("/reset-prompt")
+async def reset_system_prompt():
+    """Resets the custom system prompt and agent behavior back to clean defaults."""
+    updates = {
+        "CUSTOM_SYSTEM_PROMPT": "",
+        "AGENT_BEHAVIOR_INSTRUCTIONS": "",
+        "SPEAKING_STYLE": "professional"
+    }
+    for k, v in updates.items():
+        os.environ[k] = v
+        if hasattr(settings, k):
+            setattr(settings, k, v)
+    write_env_safely(updates)
+    write_config_version_atomic(list(updates.keys()))
+    return {
+        "status": "success",
+        "message": "Agent system prompt and behavior reset to default successfully."
+    }
+
+
+@router.get("/diagnostic")
+async def get_settings_diagnostic():
+    """
+    Diagnostic health check endpoint verifying LiveKit credentials and Qdrant readiness.
+    """
+    livekit_configured = bool(settings.LIVEKIT_API_KEY and settings.LIVEKIT_API_SECRET and settings.LIVEKIT_URL)
+    qdrant_configured = bool(settings.QDRANT_STORAGE_PATH and settings.QDRANT_COLLECTION_NAME)
+    gemini_configured = bool(settings.GEMINI_API_KEY)
+    openrouter_configured = bool(settings.OPENROUTER_API_KEY)
+
+    return {
+        "status": "ok",
+        "env_file_exists": os.path.exists(ENV_FILE_PATH),
+        "livekit": {
+            "configured": livekit_configured,
+            "url": settings.LIVEKIT_URL,
+            "api_key_set": bool(settings.LIVEKIT_API_KEY),
+            "api_secret_set": bool(settings.LIVEKIT_API_SECRET)
+        },
+        "qdrant": {
+            "configured": qdrant_configured,
+            "storage_path": settings.QDRANT_STORAGE_PATH,
+            "collection_name": settings.QDRANT_COLLECTION_NAME,
+            "fallback_score_threshold": settings.FALLBACK_SCORE_THRESHOLD
+        },
+        "providers": {
+            "active_stt": settings.effective_stt_provider,
+            "active_tts": settings.effective_tts_provider,
+            "active_llm": settings.effective_llm_provider,
+            "gemini_api_key_set": gemini_configured,
+            "openrouter_api_key_set": openrouter_configured
+        }
+    }

@@ -17,7 +17,7 @@ interface ChatBoxProps {
 }
 
 // Regex to catch tags like [chunk_uuid], [chunk_1], [chunk_xxx]
-const CITATION_TAG_REGEX = /(\[(?:chunk_[^\]\s]+)\])/g;
+const CITATION_TAG_REGEX = /(\[(?:chunk_[^\]\s]+|\d+)\])/g;
 
 function ChatMessageItem({ msg, idx }: { msg: Message; idx: number }) {
   const [isAccordionOpen, setIsAccordionOpen] = useState(false);
@@ -34,27 +34,42 @@ function ChatMessageItem({ msg, idx }: { msg: Message; idx: number }) {
       return content;
     }
 
-    // Split content by citation tag regex: [chunk_xxx]
+    // Split content by citation tag regex: [chunk_xxx] or [1], [2], etc.
     const parts = content.split(CITATION_TAG_REGEX);
     let fallbackCounter = 1;
 
     return parts.map((part, partIdx) => {
-      const match = part.match(/^\[(chunk_[^\]\s]+)\]$/);
+      const match = part.match(/^\[(?:chunk_([^\]\s]+)|(\d+))\]$/);
       if (match) {
-        const rawChunkId = match[1];
+        let badgeNumber = fallbackCounter;
+        let matchedCitation = null;
+        let rawChunkId = "";
 
-        // Match against msg.citations array to find the correct 1-based index
-        const citationIdx = citations
-          ? citations.findIndex(
-            (c) =>
-              c.chunk_id === rawChunkId ||
-              c.chunk_id === rawChunkId.replace(/^chunk_/, "") ||
-              `chunk_${c.chunk_id}` === rawChunkId
-          )
-          : -1;
+        if (match[2]) {
+          // Numbered citation like [1], [2]
+          const num = parseInt(match[2], 10);
+          badgeNumber = num;
+          const idx = num - 1;
+          if (citations && citations[idx]) {
+            matchedCitation = citations[idx];
+            rawChunkId = matchedCitation.chunk_id;
+          } else {
+            rawChunkId = `citation_${num}`;
+          }
+        } else if (match[1]) {
+          rawChunkId = match[1];
+          const citationIdx = citations
+            ? citations.findIndex(
+              (c) =>
+                c.chunk_id === rawChunkId ||
+                c.chunk_id === rawChunkId.replace(/^chunk_/, "") ||
+                `chunk_${c.chunk_id}` === rawChunkId
+            )
+            : -1;
 
-        const badgeNumber = citationIdx !== -1 ? citationIdx + 1 : fallbackCounter++;
-        const matchedCitation = citationIdx !== -1 && citations ? citations[citationIdx] : null;
+          badgeNumber = citationIdx !== -1 ? citationIdx + 1 : fallbackCounter++;
+          matchedCitation = citationIdx !== -1 && citations ? citations[citationIdx] : null;
+        }
 
         const isSelected =
           highlightedChunkId !== null &&
@@ -107,7 +122,18 @@ function ChatMessageItem({ msg, idx }: { msg: Message; idx: number }) {
             : "bg-slate-800/90 text-slate-200 border border-slate-700/60 rounded-bl-none shadow-md"
           }`}
       >
-        {renderMessageContent(msg.content, msg.citations)}
+        {!msg.content && msg.sender === "agent" ? (
+          <div className="flex items-center gap-2 text-xs text-indigo-400 italic">
+            <span className="w-2 h-2 rounded-full bg-indigo-400 animate-ping shrink-0" />
+            <span>
+              {msg.citations && msg.citations.length > 0
+                ? "Reading verified sources & formulating answer..."
+                : "Searching knowledge base..."}
+            </span>
+          </div>
+        ) : (
+          renderMessageContent(msg.content, msg.citations)
+        )}
       </div>
 
       {/* Render Grounded Citations Accordion */}
@@ -186,9 +212,9 @@ export function ChatBox({ sessionId, onNewMessage }: ChatBoxProps) {
   const handleSend = async () => {
     if (!input.trim() || loading) return;
 
-    const userMsg: Message = { sender: "user", content: input.trim() };
-    setMessages((prev) => [...prev, userMsg]);
     const currentQuery = input.trim();
+    const userMsg: Message = { sender: "user", content: currentQuery };
+    setMessages((prev) => [...prev, userMsg]);
     setInput("");
     setLoading(true);
 
@@ -196,7 +222,7 @@ export function ChatBox({ sessionId, onNewMessage }: ChatBoxProps) {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, message: currentQuery }),
+        body: JSON.stringify({ session_id: sessionId, message: currentQuery, stream: true }),
       });
 
       if (!res.ok) {
@@ -204,14 +230,93 @@ export function ChatBox({ sessionId, onNewMessage }: ChatBoxProps) {
         throw new Error(errJson.detail || errJson.error || "Chat request failed");
       }
 
-      const data = await res.json();
-      const agentMsg: Message = {
-        sender: "agent",
-        content: data.answer,
-        citations: data.citations || [],
-      };
-      setMessages((prev) => [...prev, agentMsg]);
-      if (onNewMessage) onNewMessage();
+      const contentType = res.headers.get("content-type") || "";
+      if (contentType.includes("text/event-stream") && res.body) {
+        let streamedContent = "";
+        let streamedCitations: Citation[] = [];
+
+        // Append empty agent placeholder message
+        setMessages((prev) => [
+          ...prev,
+          { sender: "agent", content: "", citations: [] },
+        ]);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n\n");
+          buffer = lines.pop() || "";
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data: ")) continue;
+            try {
+              const data = JSON.parse(trimmed.slice(6));
+              if (data.type === "citations") {
+                streamedCitations = data.citations || [];
+                setMessages((prev) => {
+                  const updated = [...prev];
+                  const lastIdx = updated.length - 1;
+                  if (lastIdx >= 0 && updated[lastIdx].sender === "agent") {
+                    updated[lastIdx] = {
+                      ...updated[lastIdx],
+                      citations: streamedCitations,
+                    };
+                  }
+                  return updated;
+                });
+              } else if (data.type === "token") {
+                streamedContent += data.text || "";
+                setMessages((prev) => {
+                  const updated = [...prev];
+                  const lastIdx = updated.length - 1;
+                  if (lastIdx >= 0 && updated[lastIdx].sender === "agent") {
+                    updated[lastIdx] = {
+                      ...updated[lastIdx],
+                      content: streamedContent,
+                    };
+                  }
+                  return updated;
+                });
+              } else if (data.type === "done") {
+                if (data.answer) streamedContent = data.answer;
+                if (data.citations) streamedCitations = data.citations;
+                setMessages((prev) => {
+                  const updated = [...prev];
+                  const lastIdx = updated.length - 1;
+                  if (lastIdx >= 0 && updated[lastIdx].sender === "agent") {
+                    updated[lastIdx] = {
+                      ...updated[lastIdx],
+                      content: streamedContent,
+                      citations: streamedCitations,
+                    };
+                  }
+                  return updated;
+                });
+              } else if (data.type === "error") {
+                throw new Error(data.error || "Streaming error");
+              }
+            } catch (parseErr) {
+              console.warn("Failed to parse SSE payload:", line, parseErr);
+            }
+          }
+        }
+        if (onNewMessage) onNewMessage();
+      } else {
+        const data = await res.json();
+        const agentMsg: Message = {
+          sender: "agent",
+          content: data.answer,
+          citations: data.citations || [],
+        };
+        setMessages((prev) => [...prev, agentMsg]);
+        if (onNewMessage) onNewMessage();
+      }
     } catch (err: any) {
       setMessages((prev) => [
         ...prev,
@@ -256,7 +361,7 @@ export function ChatBox({ sessionId, onNewMessage }: ChatBoxProps) {
           <ChatMessageItem key={idx} msg={msg} idx={idx} />
         ))}
 
-        {loading && (
+        {loading && (!messages.length || messages[messages.length - 1].sender === "user") && (
           <div className="flex items-center gap-2 text-xs text-indigo-400 italic bg-indigo-500/10 border border-indigo-500/20 px-3 py-2 rounded-xl w-fit">
             <Bot className="w-4 h-4 animate-bounce shrink-0" />
             <span>Searching vector store & synthesizing grounded answer...</span>

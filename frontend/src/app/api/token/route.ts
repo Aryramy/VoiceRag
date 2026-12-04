@@ -6,7 +6,9 @@ export const dynamic = "force-dynamic";
 export async function GET(request: NextRequest) {
   try {
     const searchParams = request.nextUrl.searchParams;
-    const room = searchParams.get("room") || "voice-room-1";
+    const sessionId = searchParams.get("session_id") || "";
+    const roomSlug = sessionId.replace(/[^a-zA-Z0-9_-]/g, "").slice(-16) || "anon";
+    const room = searchParams.get("room") || `voice-room-${roomSlug}-${Date.now()}`;
     const username = searchParams.get("username") || `user-${Math.floor(Math.random() * 10000)}`;
 
     const apiKey = process.env.LIVEKIT_API_KEY || "devkey";
@@ -16,6 +18,7 @@ export async function GET(request: NextRequest) {
     const at = new AccessToken(apiKey, apiSecret, {
       identity: username,
       ttl: "1h",
+      ...(sessionId ? { metadata: JSON.stringify({ session_id: sessionId }) } : {}),
     });
 
     at.addGrant({

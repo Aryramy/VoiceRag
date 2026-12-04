@@ -1,0 +1,20 @@
+{
+  "version": 1796395648154,
+  "timestamp": 1796395648.154109,
+  "updated_keys": [
+    "GEMINI_API_KEY"
+  ],
+  "providers": {
+    "stt": "gemini",
+    "tts": "gemini",
+    "voice": "gemini",
+    "llm": "gemini",
+    "embedding": "local",
+    "local_llm": {
+      "url": "http://127.0.0.1:8080/v1",
+      "model": "qwen3.5:4b",
+      "runtime": "llamacpp",
+      "disable_thinking": true
+    }
+  }
+}

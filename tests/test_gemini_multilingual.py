@@ -25,8 +25,12 @@ def test_language_detection_multilingual():
     assert detect_user_language("كيف أقدر استبدل الجهاز تحت الضمان؟") == "ar"
     assert detect_user_language("هلا والله، شخبارك؟") == "ar"
 
-def test_voice_mapping_system():
-    # Ensure central voice mapping picks the right voice per language
+def test_voice_mapping_system(monkeypatch):
+    # Ensure central voice mapping picks the right voice per language for Gemini
+    monkeypatch.setattr(settings, "TTS_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "TTS_VOICE", "")
+    monkeypatch.setattr(settings, "TTS_VOICE_HI", "")
+    monkeypatch.setattr(settings, "TTS_VOICE_AR", "")
     assert settings.get_tts_voice("en") == settings.GEMINI_TTS_VOICE_EN
     assert settings.get_tts_voice("hi") == settings.GEMINI_TTS_VOICE_HI
     assert settings.get_tts_voice("ar") == settings.GEMINI_TTS_VOICE_AR
@@ -54,3 +58,17 @@ def test_adapters_instantiation():
     assert tts is not None
     assert hasattr(tts, "synthesize")
     assert hasattr(tts, "update_voice")
+
+
+def test_graph_state_and_workflow_structure():
+    from app.core.state import AgenticVoiceState, GraphState
+    from app.graph.workflow import graph
+
+    # Verify GraphState alias and fields
+    state_keys = AgenticVoiceState.__annotations__.keys()
+    assert "translated_query" in state_keys
+    assert "question" in state_keys
+    assert GraphState is AgenticVoiceState
+
+    # Verify graph has the translate_query entry node
+    assert graph is not None

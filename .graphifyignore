@@ -1,0 +1,22 @@
+# Local vector databases & locks
+local_qdrant/
+qdrant_storage/
+
+# Downloaded models & engine binaries
+models/
+.models_cache/
+bin/
+
+# Audio assets & knowledge base test fixtures
+app/assets/
+data/
+
+# Evaluation runs & large test data fixtures
+eval_dataset.json
+tests/qa_6turn_results.json
+
+# SQLite databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite

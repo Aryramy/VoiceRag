@@ -1,5 +1,7 @@
 # Environments & Secrets
 .env
+.env*
+*.bak
 .env.local
 .env.*.local
 frontend/.env.local
@@ -23,10 +25,14 @@ __pycache__/
 
 # Qdrant Local Vector Storage
 qdrant_storage/
+local_qdrant/
+qdrant_local_db/
 
 # Binaries & Downloads
 bin/
 models/
+.models_cache/
+.fastembed_cache/
 *.exe
 *.zip
 *.tar.gz
@@ -39,8 +45,10 @@ frontend/out/
 frontend/tsconfig.tsbuildinfo
 .next/
 
-# Agent internals & system
-.agents/
+# Graphify & Agents
+graphify-out/*
+!graphify-out/graph.json
+!graphify-out/GRAPH_REPORT.md
 .system_generated/
 *.log
 

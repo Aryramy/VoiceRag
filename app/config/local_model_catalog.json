@@ -1,0 +1,64 @@
+{
+  "default_embed_model": "qwen3-embedding:0.6b",
+  "default_rerank_model": "BAAI/bge-reranker-v2-m3",
+  "default_rerank_threshold": 0.35,
+  "chat_presets": {
+    "fast_laptop": {
+      "id": "fast_laptop",
+      "name": "Fast Laptop",
+      "model": "gemma3:1b",
+      "size": "0.9gb",
+      "min_ram": "8gb",
+      "min_ram_gb": 8,
+      "description": "Ultra-lightweight and fast response on laptops and lower-spec hardware."
+    },
+    "balanced_recommended": {
+      "id": "balanced_recommended",
+      "name": "Balanced (Recommended)",
+      "model": "qwen3.5:4b",
+      "size": "2.8gb",
+      "min_ram": "12gb",
+      "min_ram_gb": 12,
+      "description": "Recommended balance of conversational quality, factual grounding, and low voice latency."
+    },
+    "high_accuracy_gpu": {
+      "id": "high_accuracy_gpu",
+      "name": "High Accuracy / GPU",
+      "model": "qwen3:8b",
+      "size": "5.2gb",
+      "min_ram": "20gb",
+      "min_ram_gb": 20,
+      "description": "Maximum reasoning precision and knowledge retrieval adherence for high-RAM or GPU workstations."
+    }
+  },
+  "embed_presets": [
+    {
+      "id": "qwen3-embedding:0.6b",
+      "name": "Qwen3 Embedding 0.6B",
+      "model": "qwen3-embedding:0.6b",
+      "dim": 1024,
+      "description": "Curated dense embedding model for local retrieval."
+    },
+    {
+      "id": "bge-m3",
+      "name": "BGE-M3",
+      "model": "bge-m3",
+      "dim": 1024,
+      "description": "Multilingual state-of-the-art dense and hybrid embedding model."
+    }
+  ],
+  "rerank_presets": [
+    {
+      "id": "BAAI/bge-reranker-v2-m3",
+      "name": "BGE Reranker v2 M3",
+      "model": "BAAI/bge-reranker-v2-m3",
+      "description": "High-accuracy multilingual cross-encoder reranker."
+    },
+    {
+      "id": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+      "name": "MS MARCO MiniLM L6 v2",
+      "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+      "description": "Ultra-fast low-latency cross-encoder for rapid voice queries."
+    }
+  ]
+}

@@ -1,11 +1,23 @@
+import asyncio
 import json
 import os
+import time
+import uuid
 import logging
+from typing import List, Optional, Dict, Any, AsyncGenerator
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
+from langchain_core.messages import HumanMessage, AIMessage
 from app.graph.workflow import graph
-from app.core.database import save_chat_message, get_chat_history, list_sessions
+from app.core.database import (
+    save_chat_message,
+    get_chat_history,
+    list_sessions,
+    rename_session,
+    delete_session,
+    list_documents,
+)
 from app.config import settings
 
 logger = logging.getLogger("chat_api")
@@ -14,6 +26,7 @@ router = APIRouter(prefix="/api", tags=["chat"])
 class ChatRequest(BaseModel):
     session_id: str
     message: str
+    stream: Optional[bool] = False
 
 class CitationItem(BaseModel):
     chunk_id: str
@@ -25,8 +38,109 @@ class ChatResponse(BaseModel):
     answer: str
     citations: List[CitationItem]
 
-@router.post("/chat", response_model=ChatResponse)
+async def stream_chat_events(session_id: str, message: str) -> AsyncGenerator[str, None]:
+    """Emit Server-Sent Events (SSE) for citations, tokens, and final answer."""
+    # 0. Immediate start event so HTTP 200 headers are dispatched to the client instantly
+    yield f"data: {json.dumps({'type': 'start', 'session_id': session_id})}\n\n"
+
+    # 1. Save incoming user message to SQLite
+    await save_chat_message(session_id, "user", message)
+
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def citations_callback(citations_list: List[Dict[str, Any]]):
+        await queue.put({"type": "citations", "citations": citations_list})
+
+    async def token_callback(token_str: str):
+        if token_str:
+            await queue.put({"type": "token", "text": token_str})
+
+    api_key = settings.effective_llm_api_key
+    config = {
+        "configurable": {
+            "thread_id": session_id,
+            "api_key": api_key,
+            "openrouter_key": api_key,
+            "citations_callback": citations_callback,
+            "token_callback": token_callback,
+        }
+    }
+    req_id = f"chat_{session_id}_{int(time.time()*1000)}"
+    initial_state = {
+        "raw_query": message,
+        "question": message,
+        "translated_query": "",
+        "rewritten_query": "",
+        "messages": [HumanMessage(content=message)],
+        "session_id": session_id,
+        "request_id": req_id
+    }
+
+    # Start graph execution in background task
+    task = asyncio.create_task(graph.ainvoke(initial_state, config=config))
+
+    try:
+        while not task.done() or not queue.empty():
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=0.05)
+                yield f"data: {json.dumps(item)}\n\n"
+            except asyncio.TimeoutError:
+                continue
+
+        # Extract result
+        result = await task
+        final_answer = result.get("final_answer", "")
+        route = result.get("route", "rag")
+        needs_retrieval = result.get("needs_retrieval", True)
+        is_context_relevant = result.get("is_context_relevant", False)
+        raw_citations = result.get("citations", [])
+
+        citations = []
+        if route == "rag" and needs_retrieval and is_context_relevant and raw_citations:
+            for c in raw_citations:
+                citations.append(
+                    {
+                        "chunk_id": str(c.get("chunk_id", "chunk")),
+                        "source_file": str(c.get("source_file", "Knowledge Base")),
+                        "text": str(c.get("text", ""))
+                    }
+                )
+
+        citations_json = json.dumps(citations)
+        # Save agent response to SQLite
+        await save_chat_message(session_id, "agent", final_answer, citations_json)
+
+        # Emit done event
+        done_payload = {
+            "type": "done",
+            "session_id": session_id,
+            "answer": final_answer,
+            "citations": citations
+        }
+        yield f"data: {json.dumps(done_payload)}\n\n"
+
+    except Exception as exc:
+        logger.error(f"[ChatStream] Streaming failed for session {session_id}: {exc}", exc_info=True)
+        err_payload = {
+            "type": "error",
+            "session_id": session_id,
+            "error": str(exc)
+        }
+        yield f"data: {json.dumps(err_payload)}\n\n"
+
+@router.post("/chat", response_model=None)
 async def handle_chat(req: ChatRequest):
+    if req.stream:
+        return StreamingResponse(
+            stream_chat_events(req.session_id, req.message),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            }
+        )
+
     try:
         # 1. Save incoming user message to SQLite
         await save_chat_message(req.session_id, "user", req.message)
@@ -40,7 +154,16 @@ async def handle_chat(req: ChatRequest):
                 "openrouter_key": api_key
             }
         }
-        initial_state = {"raw_query": req.message, "messages": []}
+        req_id = f"chat_{req.session_id}_{int(time.time()*1000)}"
+        initial_state = {
+            "raw_query": req.message,
+            "question": req.message,
+            "translated_query": "",
+            "rewritten_query": "",
+            "messages": [HumanMessage(content=req.message)],
+            "session_id": req.session_id,
+            "request_id": req_id
+        }
 
         result = await graph.ainvoke(initial_state, config=config)
 
@@ -48,24 +171,20 @@ async def handle_chat(req: ChatRequest):
         retrieved_docs = result.get("retrieved_context", [])
         raw_citations = result.get("citations", [])
 
-        # 3. Format citations for UI rendering
+        # 3. Format citations for UI rendering with strict Hard Citation Invariant
+        route = result.get("route", "rag")
+        needs_retrieval = result.get("needs_retrieval", True)
+        is_context_relevant = result.get("is_context_relevant", False)
+        raw_citations = result.get("citations", [])
+
         citations = []
-        if raw_citations:
+        if route == "rag" and needs_retrieval and is_context_relevant and raw_citations:
             for c in raw_citations:
                 citations.append(
                     CitationItem(
                         chunk_id=str(c.get("chunk_id", "chunk")),
                         source_file=str(c.get("source_file", "Knowledge Base")),
                         text=str(c.get("text", ""))
-                    )
-                )
-        else:
-            for doc in retrieved_docs:
-                citations.append(
-                    CitationItem(
-                        chunk_id=str(doc.get("id", "chunk")),
-                        source_file=str(doc.get("source_file", "Knowledge Base")),
-                        text=str(doc.get("text", ""))
                     )
                 )
 
@@ -85,6 +204,18 @@ async def handle_chat(req: ChatRequest):
         logger.error(f"Chat processing failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Chat processing failed: {str(e)}")
 
+@router.post("/chat/stream")
+async def handle_chat_stream(req: ChatRequest):
+    return StreamingResponse(
+        stream_chat_events(req.session_id, req.message),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        }
+    )
+
 @router.get("/chat/history/{session_id}")
 async def get_history(session_id: str):
     history = await get_chat_history(session_id)
@@ -94,3 +225,39 @@ async def get_history(session_id: str):
 async def get_sessions():
     sessions = await list_sessions()
     return {"sessions": sessions}
+
+
+class SessionRenameRequest(BaseModel):
+    title: str
+
+
+@router.patch("/sessions/{session_id}")
+async def rename_chat_session(session_id: str, req: SessionRenameRequest):
+    success = await rename_session(session_id, req.title)
+    if not success:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found.")
+    return {"status": "ok", "session_id": session_id, "title": req.title}
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_chat_session(session_id: str):
+    success = await delete_session(session_id)
+    if not success:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found.")
+    return {"status": "ok", "session_id": session_id}
+
+
+@router.get("/sources")
+async def get_client_sources():
+    """Client-facing read-only endpoint returning only approved documents."""
+    docs = await list_documents(approved_only=True)
+    sources = [
+        {
+            "id": d.get("id"),
+            "filename": d.get("filename"),
+            "chunk_count": d.get("chunk_count", 0),
+            "uploaded_at": d.get("uploaded_at"),
+        }
+        for d in docs
+    ]
+    return {"sources": sources}

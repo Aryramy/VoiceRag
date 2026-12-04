@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "graphify": {
+      "command": "C:/Users/arehman/.local/bin/graphify-mcp.exe",
+      "args": [
+        "C:/Users/arehman/Desktop/AI Projects/VoiceRag/graphify-out/graph.json"
+      ]
+    }
+  }
+}

@@ -33,6 +33,9 @@ async def run_tests():
         print(f"Raw Output (with citations): {raw_answer}")
         print(f"Spoken Output (clean TTS): {spoken_text}")
 
+def test_pipeline_graph_structure():
+    assert graph is not None
+
 if __name__ == "__main__":
     asyncio.run(run_tests())
 

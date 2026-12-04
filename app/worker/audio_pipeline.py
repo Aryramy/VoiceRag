@@ -1,6 +1,6 @@
 import re
 
-CITATION_REGEX = re.compile(r"\[chunk_[a-zA-Z0-9_\-]+\]|\[chunk_\d+\]")
+CITATION_REGEX = re.compile(r"\[(?:chunk_[a-zA-Z0-9_\-]+(?:\s*,\s*chunk_[a-zA-Z0-9_\-]+)*|\d+)\]")
 
 def strip_citations_for_tts(text: str, lang: str = "en") -> str:
     """Strips citation markers like [chunk_1] or [chunk_uuid] before sending text to Speech Synthesis.

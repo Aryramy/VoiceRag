@@ -17,33 +17,48 @@ export function useLiveKitSession() {
     error: null,
   });
 
-  const connect = useCallback(async (roomName: string = "voice-room-1", username?: string) => {
-    setSession((prev) => ({ ...prev, isLoading: true, error: null }));
-    try {
-      const uname = username || `user-${Math.floor(Math.random() * 10000)}`;
-      const res = await fetch(`/api/token?room=${encodeURIComponent(roomName)}&username=${encodeURIComponent(uname)}`);
-      
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || `Failed to fetch join token (${res.status})`);
-      }
+  const connect = useCallback(
+    async (
+      roomName?: string,
+      username?: string,
+      sessionId?: string
+    ) => {
+      setSession((prev) => ({ ...prev, isLoading: true, error: null }));
+      try {
+        const uname = username || `user-${Math.floor(Math.random() * 10000)}`;
+        const resolvedRoom = roomName || `voice-room-${(sessionId || "default").replace(/[^a-zA-Z0-9_-]/g, "").slice(-16)}-${Date.now()}`;
+        const params = new URLSearchParams({
+          room: resolvedRoom,
+          username: uname,
+        });
+        if (sessionId) {
+          params.append("session_id", sessionId);
+        }
+        const res = await fetch(`/api/token?${params.toString()}`);
+        
+        if (!res.ok) {
+          const errorData = await res.json().catch(() => ({}));
+          throw new Error(errorData.detail || errorData.error || `Failed to fetch join token (${res.status})`);
+        }
 
-      const data = await res.json();
-      setSession({
-        token: data.token,
-        url: data.url,
-        isLoading: false,
-        error: null,
-      });
-    } catch (err: any) {
-      setSession({
-        token: null,
-        url: null,
-        isLoading: false,
-        error: err.message || "Failed to establish voice session",
-      });
-    }
-  }, []);
+        const data = await res.json();
+        setSession({
+          token: data.token,
+          url: data.url,
+          isLoading: false,
+          error: null,
+        });
+      } catch (err: any) {
+        setSession({
+          token: null,
+          url: null,
+          isLoading: false,
+          error: err.message || "Failed to establish voice session",
+        });
+      }
+    },
+    []
+  );
 
   const disconnect = useCallback((reason?: string) => {
     setSession((prev) => ({
