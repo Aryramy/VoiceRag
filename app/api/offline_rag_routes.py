@@ -1,9 +1,11 @@
 import json
 import logging
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from app.auth.dependencies import AuthenticatedUser, get_current_user, require_admin
 
 from app.config import settings
 from app.services.local_llm_service import resolve_local_api_key
@@ -20,6 +22,7 @@ class IngestRequest(BaseModel):
     text: str = Field(..., description="Full text content of document or chapter")
     doc_title: str = Field(..., description="Document title for attribution and slugging")
     section_title: str = Field("General", description="Section title or heading")
+    visibility: str = Field("admin_only", description="Visibility: 'public' or 'admin_only'")
     ollama_base_url: Optional[str] = Field(None, description="Optional local Ollama base URL")
     embed_model: Optional[str] = Field(None, description="Optional embedding model override")
 
@@ -41,7 +44,7 @@ class ChatRequest(BaseModel):
     num_ctx: int = Field(8192, description="Context window size in tokens")
 
 
-async def stream_rag_chat(cfg: OfflineRAGConfig, query: str):
+async def stream_rag_chat(cfg: OfflineRAGConfig, query: str, user_role: str = "user"):
     """
     Streams Server-Sent Events (SSE) from OfflineRAGPipeline.stream_answer.
     Yields data: {"token": "..."}\n\n chunks, ending with data: [DONE]\n\n.
@@ -50,13 +53,13 @@ async def stream_rag_chat(cfg: OfflineRAGConfig, query: str):
         pipeline = get_offline_rag_pipeline()
     except RuntimeError as re:
         logger.error(f"[OfflineRAGChat] Pipeline error: {re}")
-        err_payload = json.dumps({"error": str(re), "token": ""})
+        err_payload = json.dumps({"error": "Offline RAG pipeline unavailable.", "token": ""})
         yield f"data: {err_payload}\n\n"
         yield f"data: [DONE]\n\n"
         return
 
     try:
-        async for token in pipeline.stream_answer(cfg, query):
+        async for token in pipeline.stream_answer(cfg, query, user_role=user_role):
             payload = json.dumps({"token": token, "text": token})
             yield f"data: {payload}\n\n"
         yield f"data: [DONE]\n\n"
@@ -67,7 +70,7 @@ async def stream_rag_chat(cfg: OfflineRAGConfig, query: str):
         yield f"data: [DONE]\n\n"
 
 
-@router.post("/ingest")
+@router.post("/ingest", dependencies=[Depends(require_admin)])
 async def ingest_document(req: IngestRequest):
     """
     Ingests, chunks, embeds, and indexes a text document into the local offline Qdrant collection.
@@ -88,12 +91,14 @@ async def ingest_document(req: IngestRequest):
         embed_model=embed_model,
     )
 
+    vis = req.visibility if req.visibility in ("public", "admin_only") else "admin_only"
     try:
         result = await pipeline.index_document(
             cfg=cfg,
             text=req.text,
             doc_title=req.doc_title,
             section_title=req.section_title,
+            visibility=vis,
         )
         return {
             "success": True,
@@ -109,20 +114,21 @@ async def ingest_document(req: IngestRequest):
 
 
 @router.post("/chat")
-async def chat_offline(req: ChatRequest):
+async def chat_offline(req: ChatRequest, current_user: AuthenticatedUser = Depends(get_current_user)):
     """
     Executes grounded local RAG retrieval and streams the answer over SSE.
     """
+    is_admin = current_user.role == "admin"
     cfg = OfflineRAGConfig(
-        chat_runtime=req.chat_runtime,
-        chat_base_url=req.chat_base_url,
-        chat_model=req.chat_model,
-        ollama_base_url=req.ollama_base_url,
-        embed_model=req.embed_model,
+        chat_runtime=req.chat_runtime if is_admin else getattr(settings, "LOCAL_CHAT_RUNTIME", "ollama"),
+        chat_base_url=req.chat_base_url if is_admin else getattr(settings, "LOCAL_LLM_URL", "http://127.0.0.1:11434"),
+        chat_model=req.chat_model if is_admin else getattr(settings, "LOCAL_LLM_MODEL", "qwen3.5:4b"),
+        ollama_base_url=req.ollama_base_url if is_admin else getattr(settings, "LOCAL_LLM_URL", "http://127.0.0.1:11434"),
+        embed_model=req.embed_model if is_admin else getattr(settings, "OFFLINE_EMBED_MODEL", "qwen3-embedding:0.6b"),
         rerank_enabled=req.rerank_enabled,
         rerank_model=req.rerank_model,
         rerank_threshold=req.rerank_threshold,
-        chat_api_key=resolve_local_api_key(req.chat_api_key),
+        chat_api_key=resolve_local_api_key(req.chat_api_key if is_admin else None),
         disable_thinking=req.disable_thinking,
         scrub_think_tags=req.scrub_think_tags,
         max_tokens=req.max_tokens,
@@ -130,12 +136,12 @@ async def chat_offline(req: ChatRequest):
     )
 
     return StreamingResponse(
-        stream_rag_chat(cfg, req.query),
+        stream_rag_chat(cfg, req.query, user_role=current_user.role),
         media_type="text/event-stream"
     )
 
 
-@router.get("/status")
+@router.get("/status", dependencies=[Depends(require_admin)])
 async def get_offline_rag_status():
     """
     Checks whether the offline RAG pipeline singleton is active and reports cache states.

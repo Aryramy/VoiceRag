@@ -24,6 +24,8 @@ import { VoicesTab } from "@/components/settings/VoicesTab";
 import { RagTab } from "@/components/settings/RagTab";
 import { DiagnosticsTab } from "@/components/settings/DiagnosticsTab";
 import { MigrationModal } from "@/components/settings/MigrationModal";
+import { AdminGuard } from "@/components/admin/AdminGuard";
+import { authFetch } from "@/lib/apiClient";
 
 interface CategoryTabItem {
   id: TabCategory;
@@ -60,6 +62,14 @@ const CATEGORY_TABS: CategoryTabItem[] = [
 ];
 
 export default function SettingsPage() {
+  return (
+    <AdminGuard>
+      <SettingsPageInner />
+    </AdminGuard>
+  );
+}
+
+function SettingsPageInner() {
   const [activeTab, setActiveTab] = useState<TabCategory>("unified_ai");
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -92,7 +102,7 @@ export default function SettingsPage() {
     setIsLoading(true);
     try {
       // 1. Fetch settings
-      const settingsRes = await fetch("/api/settings");
+      const settingsRes = await authFetch("/api/settings");
       if (settingsRes.ok) {
         const data = await settingsRes.json();
         const flat: Record<string, string> = {};
@@ -108,14 +118,14 @@ export default function SettingsPage() {
       }
 
       // 2. Fetch providers
-      const provRes = await fetch("/api/providers");
+      const provRes = await authFetch("/api/providers");
       if (provRes.ok) {
         const provData = await provRes.json();
         setProviders(provData.providers || []);
       }
 
       // 3. Fetch RAG collection status for dimension
-      const ragRes = await fetch("/api/rag/reindex/status");
+      const ragRes = await authFetch("/api/rag/reindex/status");
       if (ragRes.ok) {
         const ragData = await ragRes.json();
         if (ragData.target_dim) {
@@ -166,7 +176,7 @@ export default function SettingsPage() {
         updates[k] = formSettings[k];
       });
 
-      const res = await fetch("/api/settings", {
+      const res = await authFetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ settings: updates }),

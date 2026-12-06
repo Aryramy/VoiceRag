@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import { authFetch } from "@/lib/apiClient";
 
 export interface DocumentInfo {
   filename: string;
@@ -64,7 +65,7 @@ export function useChatSession() {
 
   const deleteDocument = useCallback(async (filename: string) => {
     try {
-      const res = await fetch(`/api/upload?filename=${encodeURIComponent(filename)}`, {
+      const res = await authFetch(`/api/upload?filename=${encodeURIComponent(filename)}`, {
         method: "DELETE",
       });
       if (res.ok) {

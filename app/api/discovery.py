@@ -11,17 +11,29 @@ import time
 import base64
 import hashlib
 import logging
+import uuid
 from typing import Dict, List, Optional, Any, Tuple
+from urllib.parse import urlparse
 import httpx
-from fastapi import APIRouter, Header, Query, HTTPException, status
+from fastapi import APIRouter, Depends, Header, Query, HTTPException, status
 from pydantic import BaseModel, Field
 
+from app.auth.dependencies import AuthenticatedUser, require_admin
 from app.config import settings, resolve_tts_voice
+from app.core.database import record_usage_background
+from app.core.pricing import extract_gemini_usage, extract_openai_usage
 from app.core.registry import registry, CapabilityType, ModelSpec, VoicePersona
 from app.api.settings import mask_secret, load_env_raw, get_current_setting, is_masked_or_sentinel
 
 logger = logging.getLogger("api_discovery")
-router = APIRouter(prefix="/api/providers", tags=["Providers & Discovery"])
+router = APIRouter(prefix="/api/providers", tags=["Providers & Discovery"], dependencies=[Depends(require_admin)])
+
+_ALLOWED_PROVIDER_HOSTS = {
+    "openai": {"api.openai.com"},
+    "openrouter": {"openrouter.ai", "api.openrouter.ai"},
+    "cheaperinference": {"api.cheaperinference.com"},
+    "gemini": {"generativelanguage.googleapis.com"},
+}
 
 # 1-hour in-memory cache: (cache_key) -> (expiry_timestamp, models_list)
 _MODEL_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
@@ -68,15 +80,20 @@ def _get_base_url_for_provider(provider_id: str, raw_env: Dict[str, str], overri
     if not prov:
         return ""
     
-    # Only honor override_url if it is appropriate for this provider
+    # Only honor override_url if it is appropriate and safe (no SSRF / key exfiltration)
     if isinstance(override_url, str) and override_url.strip():
         clean_override = override_url.strip().rstrip("/")
-        if prov.id == "cheaperinference":
+        parsed = urlparse(clean_override)
+        host = (parsed.hostname or "").lower()
+        allowed_hosts = _ALLOWED_PROVIDER_HOSTS.get(prov.id, set())
+        if parsed.scheme in ("https", "http") and host in allowed_hosts:
             return clean_override
-        elif prov.id == "openai" and "cheaperinference" not in clean_override and "openrouter" not in clean_override:
+        if prov.id in ("openai", "cheaperinference") and host in ("127.0.0.1", "localhost"):
             return clean_override
-        elif prov.id == "openrouter" and "cheaperinference" not in clean_override:
-            return clean_override
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Disallowed base_url host '{host}' for provider '{prov.id}'.",
+        )
     
     if prov.base_url_env:
         env_url = get_current_setting(prov.base_url_env, raw_env)
@@ -640,12 +657,16 @@ async def get_provider_voices(
 
 
 @router.post("/test", response_model=ConnectionTestResponse)
-async def test_provider_connection(payload: ConnectionTestRequest):
+async def test_provider_connection(
+    payload: ConnectionTestRequest,
+    current_user: Optional[AuthenticatedUser] = Depends(require_admin),
+):
     """
     Performs a lightweight, non-mutating health check against the provider for that specific
     capability, returning latency_ms, status message, and capability verification details.
     """
     t0 = time.perf_counter()
+    acting_user_id = getattr(current_user, "id", None)
     prov = registry.get_provider(payload.provider)
     if not prov:
         return ConnectionTestResponse(
@@ -686,6 +707,19 @@ async def test_provider_connection(payload: ConnectionTestRequest):
             dense_client = get_dense_embeddings()
             _ = dense_client.embed_query("ping")
             latency_ms = int((time.perf_counter() - t0) * 1000)
+            record_usage_background(
+                request_id=str(uuid.uuid4()),
+                user_id=acting_user_id,
+                channel="system",
+                capability="embedding",
+                operation="connection_test",
+                provider="local",
+                model_id=model or "BAAI/bge-small-en-v1.5",
+                input_tokens=1,
+                usage_source="estimated_chars",
+                latency_ms=float(latency_ms),
+                status="success",
+            )
             return ConnectionTestResponse(
                 success=True,
                 latency_ms=latency_ms,
@@ -722,6 +756,7 @@ async def test_provider_connection(payload: ConnectionTestRequest):
                     cfg["system_instruction"] = live_sys_instr
 
                 pcm_chunks = []
+                live_usage: Dict[str, Any] = {}
                 test_phrase = f"Hello! This is {live_voice} testing Gemini Live."
                 try:
                     async with client.aio.live.connect(model=live_model, config=cfg) as session:
@@ -730,6 +765,11 @@ async def test_provider_connection(payload: ConnectionTestRequest):
                             turn_complete=True
                         )
                         async for response in session.receive():
+                            u_meta = getattr(response, "usage_metadata", None)
+                            if u_meta:
+                                parsed_u = extract_gemini_usage(u_meta)
+                                if parsed_u.get("has_usage"):
+                                    live_usage = parsed_u
                             server_content = response.server_content
                             if server_content and server_content.model_turn:
                                 for part in server_content.model_turn.parts:
@@ -747,6 +787,27 @@ async def test_provider_connection(payload: ConnectionTestRequest):
                         audio_preview_url = None
 
                     latency_ms = int((time.perf_counter() - t0) * 1000)
+                    audio_secs = len(all_pcm) / (24000 * 2) if all_pcm else 0.0
+                    has_exact = bool(live_usage.get("has_usage"))
+                    record_usage_background(
+                        request_id=str(uuid.uuid4()),
+                        user_id=acting_user_id,
+                        channel="system",
+                        capability="live_model",
+                        operation="voice_preview",
+                        provider="gemini",
+                        model_id=live_model,
+                        input_tokens=int(live_usage.get("input_tokens") or (0 if has_exact else max(1, len(test_phrase) // 4))),
+                        output_tokens=int(live_usage.get("output_tokens") or 0),
+                        cached_tokens=int(live_usage.get("cached_tokens") or 0),
+                        thinking_tokens=int(live_usage.get("thinking_tokens") or 0),
+                        audio_input_tokens=int(live_usage.get("audio_input_tokens") or 0),
+                        audio_output_tokens=int(live_usage.get("audio_output_tokens") or (0 if has_exact else int(round(audio_secs * 25)))),
+                        audio_duration_seconds=round(audio_secs, 3),
+                        usage_source="provider_exact" if has_exact else "estimated_chars",
+                        latency_ms=float(latency_ms),
+                        status="success",
+                    )
                     return ConnectionTestResponse(
                         success=True,
                         latency_ms=latency_ms,
@@ -773,17 +834,50 @@ async def test_provider_connection(payload: ConnectionTestRequest):
                 from google import genai
                 client = genai.Client(api_key=api_key)
                 # Non-mutating lightweight ping
-                _ = await client.aio.models.generate_content(
-                    model=model or "gemini-3.1-flash-lite",
+                used_llm_model = model or "gemini-3.1-flash-lite"
+                gen_res = await client.aio.models.generate_content(
+                    model=used_llm_model,
                     contents="ping",
                     config={"max_output_tokens": 1}
+                )
+                u_meta = extract_gemini_usage(getattr(gen_res, "usage_metadata", None))
+                has_exact = bool(u_meta.get("has_usage"))
+                record_usage_background(
+                    request_id=str(uuid.uuid4()),
+                    user_id=acting_user_id,
+                    channel="system",
+                    capability="llm",
+                    operation="connection_test",
+                    provider="gemini",
+                    model_id=used_llm_model,
+                    input_tokens=int(u_meta.get("input_tokens") or (0 if has_exact else 1)),
+                    output_tokens=int(u_meta.get("output_tokens") or (0 if has_exact else 1)),
+                    cached_tokens=int(u_meta.get("cached_tokens") or 0),
+                    thinking_tokens=int(u_meta.get("thinking_tokens") or 0),
+                    usage_source="provider_exact" if has_exact else "estimated_chars",
+                    latency_ms=(time.perf_counter() - t0) * 1000,
+                    status="success",
                 )
             elif cap_enum == CapabilityType.EMBEDDING:
                 from google import genai
                 client = genai.Client(api_key=api_key)
+                used_emb_model = model or "text-embedding-004"
                 _ = await client.aio.models.embed_content(
-                    model=model or "text-embedding-004",
+                    model=used_emb_model,
                     contents="ping"
+                )
+                record_usage_background(
+                    request_id=str(uuid.uuid4()),
+                    user_id=acting_user_id,
+                    channel="system",
+                    capability="embedding",
+                    operation="connection_test",
+                    provider="gemini",
+                    model_id=used_emb_model,
+                    input_tokens=1,
+                    usage_source="estimated_chars",
+                    latency_ms=(time.perf_counter() - t0) * 1000,
+                    status="success",
                 )
             elif cap_enum == CapabilityType.TTS:
                 from google import genai
@@ -860,6 +954,29 @@ async def test_provider_connection(payload: ConnectionTestRequest):
                         b64_str = str(audio_data)
                     audio_preview_url = f"data:audio/wav;base64,{b64_str}"
                     latency_ms = int((time.perf_counter() - t0) * 1000)
+                    tts_u = extract_gemini_usage(getattr(res, "usage", None) or getattr(res, "usage_metadata", None))
+                    has_exact = bool(tts_u.get("has_usage"))
+                    raw_len = len(audio_data) if isinstance(audio_data, bytes) else int(len(str(audio_data)) * 0.75)
+                    est_secs = raw_len / (24000 * 2) if raw_len > 0 else 0.0
+                    record_usage_background(
+                        request_id=str(uuid.uuid4()),
+                        user_id=acting_user_id,
+                        channel="system",
+                        capability="tts",
+                        operation="voice_preview",
+                        provider="gemini",
+                        model_id=tts_model,
+                        input_tokens=int(tts_u.get("input_tokens") or (0 if has_exact else max(1, len(test_phrase) // 4))),
+                        output_tokens=int(tts_u.get("output_tokens") or 0),
+                        cached_tokens=int(tts_u.get("cached_tokens") or 0),
+                        thinking_tokens=int(tts_u.get("thinking_tokens") or 0),
+                        audio_output_tokens=int(tts_u.get("audio_output_tokens") or (0 if has_exact else int(round(est_secs * 25)))),
+                        character_count=len(test_phrase),
+                        audio_duration_seconds=round(est_secs, 3),
+                        usage_source="provider_exact" if has_exact else "estimated_chars",
+                        latency_ms=float(latency_ms),
+                        status="success",
+                    )
                     return ConnectionTestResponse(
                         success=True,
                         latency_ms=latency_ms,
@@ -907,8 +1024,9 @@ async def test_provider_connection(payload: ConnectionTestRequest):
 
             if cap_enum == CapabilityType.LLM:
                 # Test minimal chat completion
+                used_llm_model = model or "gpt-4o-mini"
                 payload_json = {
-                    "model": model or "gpt-4o-mini",
+                    "model": used_llm_model,
                     "messages": [{"role": "user", "content": "ping"}],
                     "max_tokens": 1
                 }
@@ -919,9 +1037,29 @@ async def test_provider_connection(payload: ConnectionTestRequest):
                         latency_ms=int((time.perf_counter() - t0) * 1000),
                         message=f"{prov.name} API returned error {resp.status_code}: {resp.text[:180]}"
                     )
+                u_llm = extract_openai_usage(resp.json())
+                has_exact = bool(u_llm.get("has_usage"))
+                record_usage_background(
+                    request_id=str(uuid.uuid4()),
+                    user_id=acting_user_id,
+                    channel="system",
+                    capability="llm",
+                    operation="connection_test",
+                    provider=prov.id,
+                    model_id=used_llm_model,
+                    input_tokens=int(u_llm.get("input_tokens") or (0 if has_exact else 1)),
+                    output_tokens=int(u_llm.get("output_tokens") or (0 if has_exact else 1)),
+                    cached_tokens=int(u_llm.get("cached_tokens") or 0),
+                    thinking_tokens=int(u_llm.get("thinking_tokens") or 0),
+                    provider_cost_usd=u_llm.get("provider_cost_usd"),
+                    usage_source="provider_exact" if has_exact else "estimated_chars",
+                    latency_ms=(time.perf_counter() - t0) * 1000,
+                    status="success",
+                )
             elif cap_enum == CapabilityType.EMBEDDING:
+                used_emb_model = model or "text-embedding-3-small"
                 payload_json = {
-                    "model": model or "text-embedding-3-small",
+                    "model": used_emb_model,
                     "input": "ping"
                 }
                 resp = await client.post(f"{base_url}/embeddings", headers=headers, json=payload_json)
@@ -931,6 +1069,24 @@ async def test_provider_connection(payload: ConnectionTestRequest):
                         latency_ms=int((time.perf_counter() - t0) * 1000),
                         message=f"{prov.name} API returned error {resp.status_code}: {resp.text[:180]}"
                     )
+                resp_json = resp.json()
+                usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
+                in_tok = int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0)
+                raw_cost = usage.get("cost")
+                record_usage_background(
+                    request_id=str(uuid.uuid4()),
+                    user_id=acting_user_id,
+                    channel="system",
+                    capability="embedding",
+                    operation="connection_test",
+                    provider=prov.id,
+                    model_id=used_emb_model,
+                    input_tokens=in_tok if in_tok > 0 else 1,
+                    provider_cost_usd=float(raw_cost) if isinstance(raw_cost, (int, float)) else None,
+                    usage_source="provider_exact" if in_tok > 0 else "estimated_chars",
+                    latency_ms=(time.perf_counter() - t0) * 1000,
+                    status="success",
+                )
             elif cap_enum == CapabilityType.TTS:
                 tts_model = model or (prov.specs[CapabilityType.TTS].default_model if CapabilityType.TTS in prov.specs else "tts-1")
                 raw_voice = (payload.voice_id or "").strip()
@@ -991,6 +1147,19 @@ async def test_provider_connection(payload: ConnectionTestRequest):
                         mime_prefix = "data:audio/wav;base64,"
                         b64_str = base64.b64encode(wav_bytes).decode("ascii")
                     audio_preview_url = f"{mime_prefix}{b64_str}"
+                    record_usage_background(
+                        request_id=str(uuid.uuid4()),
+                        user_id=acting_user_id,
+                        channel="system",
+                        capability="tts",
+                        operation="voice_preview",
+                        provider=prov.id,
+                        model_id=tts_model,
+                        character_count=len(test_phrase),
+                        usage_source="provider_exact",
+                        latency_ms=float(latency_ms),
+                        status="success",
+                    )
                     return ConnectionTestResponse(
                         success=True,
                         latency_ms=latency_ms,

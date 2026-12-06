@@ -5,12 +5,17 @@ import time
 import uuid
 import logging
 from typing import List, Optional, Dict, Any, AsyncGenerator
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from langchain_core.messages import HumanMessage, AIMessage
+from app.auth.database import auth_db_session
+from app.auth.dependencies import AuthenticatedUser, get_current_user
+from app.auth.sessions import is_session_valid
 from app.graph.workflow import graph
 from app.core.database import (
+    ensure_owned_session,
+    get_session_owner,
     save_chat_message,
     get_chat_history,
     list_sessions,
@@ -38,13 +43,38 @@ class ChatResponse(BaseModel):
     answer: str
     citations: List[CitationItem]
 
-async def stream_chat_events(session_id: str, message: str) -> AsyncGenerator[str, None]:
+async def _assert_session_access(session_id: str, user_id: str, *, allow_create: bool = False) -> None:
+    exists, owner_id = await get_session_owner(session_id)
+    if exists:
+        if owner_id != user_id:
+            raise HTTPException(status_code=403, detail="Access denied to this conversation.")
+        return
+    if not allow_create:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found.")
+
+
+def _check_session_still_active(user: AuthenticatedUser) -> bool:
+    with auth_db_session() as db:
+        return is_session_valid(
+            db,
+            user_id=user.id,
+            jti=user.jti,
+            token_version=user.token_version,
+        ) is not None
+
+
+async def stream_chat_events(
+    session_id: str,
+    message: str,
+    current_user: AuthenticatedUser,
+    request: Optional[Request] = None,
+) -> AsyncGenerator[str, None]:
     """Emit Server-Sent Events (SSE) for citations, tokens, and final answer."""
     # 0. Immediate start event so HTTP 200 headers are dispatched to the client instantly
     yield f"data: {json.dumps({'type': 'start', 'session_id': session_id})}\n\n"
 
-    # 1. Save incoming user message to SQLite
-    await save_chat_message(session_id, "user", message)
+    # 1. Save incoming user message to SQLite with strict user_id ownership
+    await save_chat_message(session_id, "user", message, user_id=current_user.id)
 
     queue: asyncio.Queue = asyncio.Queue()
 
@@ -58,11 +88,12 @@ async def stream_chat_events(session_id: str, message: str) -> AsyncGenerator[st
     api_key = settings.effective_llm_api_key
     config = {
         "configurable": {
-            "thread_id": session_id,
+            "thread_id": f"{current_user.id}::{session_id}",
             "api_key": api_key,
             "openrouter_key": api_key,
             "citations_callback": citations_callback,
             "token_callback": token_callback,
+            "response_mode": "text",
         }
     }
     req_id = f"chat_{session_id}_{int(time.time()*1000)}"
@@ -73,14 +104,26 @@ async def stream_chat_events(session_id: str, message: str) -> AsyncGenerator[st
         "rewritten_query": "",
         "messages": [HumanMessage(content=message)],
         "session_id": session_id,
-        "request_id": req_id
+        "request_id": req_id,
+        "user_id": current_user.id,
+        "user_role": current_user.role,
     }
 
     # Start graph execution in background task
     task = asyncio.create_task(graph.ainvoke(initial_state, config=config))
+    last_recheck = time.monotonic()
 
     try:
         while not task.done() or not queue.empty():
+            if request is not None and await request.is_disconnected():
+                task.cancel()
+                return
+            if time.monotonic() - last_recheck >= 5.0:
+                last_recheck = time.monotonic()
+                if not _check_session_still_active(current_user):
+                    task.cancel()
+                    yield f"data: {json.dumps({'type': 'error', 'session_id': session_id, 'error': 'Session revoked or expired.'})}\n\n"
+                    return
             try:
                 item = await asyncio.wait_for(queue.get(), timeout=0.05)
                 yield f"data: {json.dumps(item)}\n\n"
@@ -108,7 +151,7 @@ async def stream_chat_events(session_id: str, message: str) -> AsyncGenerator[st
 
         citations_json = json.dumps(citations)
         # Save agent response to SQLite
-        await save_chat_message(session_id, "agent", final_answer, citations_json)
+        await save_chat_message(session_id, "agent", final_answer, citations_json, user_id=current_user.id)
 
         # Emit done event
         done_payload = {
@@ -119,20 +162,28 @@ async def stream_chat_events(session_id: str, message: str) -> AsyncGenerator[st
         }
         yield f"data: {json.dumps(done_payload)}\n\n"
 
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
     except Exception as exc:
         logger.error(f"[ChatStream] Streaming failed for session {session_id}: {exc}", exc_info=True)
         err_payload = {
             "type": "error",
             "session_id": session_id,
-            "error": str(exc)
+            "error": "Chat processing failed."
         }
         yield f"data: {json.dumps(err_payload)}\n\n"
 
 @router.post("/chat", response_model=None)
-async def handle_chat(req: ChatRequest):
+async def handle_chat(
+    req: ChatRequest,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    await _assert_session_access(req.session_id, current_user.id, allow_create=True)
     if req.stream:
         return StreamingResponse(
-            stream_chat_events(req.session_id, req.message),
+            stream_chat_events(req.session_id, req.message, current_user, request=request),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -143,15 +194,16 @@ async def handle_chat(req: ChatRequest):
 
     try:
         # 1. Save incoming user message to SQLite
-        await save_chat_message(req.session_id, "user", req.message)
+        await save_chat_message(req.session_id, "user", req.message, user_id=current_user.id)
 
         # 2. Invoke LangGraph pipeline
         api_key = settings.effective_llm_api_key
         config = {
             "configurable": {
-                "thread_id": req.session_id,
+                "thread_id": f"{current_user.id}::{req.session_id}",
                 "api_key": api_key,
-                "openrouter_key": api_key
+                "openrouter_key": api_key,
+                "response_mode": "text",
             }
         }
         req_id = f"chat_{req.session_id}_{int(time.time()*1000)}"
@@ -162,14 +214,14 @@ async def handle_chat(req: ChatRequest):
             "rewritten_query": "",
             "messages": [HumanMessage(content=req.message)],
             "session_id": req.session_id,
-            "request_id": req_id
+            "request_id": req_id,
+            "user_id": current_user.id,
+            "user_role": current_user.role,
         }
 
         result = await graph.ainvoke(initial_state, config=config)
 
         final_answer = result.get("final_answer", "")
-        retrieved_docs = result.get("retrieved_context", [])
-        raw_citations = result.get("citations", [])
 
         # 3. Format citations for UI rendering with strict Hard Citation Invariant
         route = result.get("route", "rag")
@@ -190,9 +242,9 @@ async def handle_chat(req: ChatRequest):
 
         citations_dict = [c.model_dump() if hasattr(c, "model_dump") else c.dict() for c in citations]
         citations_json = json.dumps(citations_dict)
-        
+
         # 4. Save agent response to SQLite
-        await save_chat_message(req.session_id, "agent", final_answer, citations_json)
+        await save_chat_message(req.session_id, "agent", final_answer, citations_json, user_id=current_user.id)
 
         return ChatResponse(
             session_id=req.session_id,
@@ -200,14 +252,23 @@ async def handle_chat(req: ChatRequest):
             citations=citations
         )
 
+    except HTTPException:
+        raise
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Access denied to this conversation.")
     except Exception as e:
         logger.error(f"Chat processing failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Chat processing failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Chat processing failed.")
 
 @router.post("/chat/stream")
-async def handle_chat_stream(req: ChatRequest):
+async def handle_chat_stream(
+    req: ChatRequest,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    await _assert_session_access(req.session_id, current_user.id, allow_create=True)
     return StreamingResponse(
-        stream_chat_events(req.session_id, req.message),
+        stream_chat_events(req.session_id, req.message, current_user, request=request),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -217,13 +278,14 @@ async def handle_chat_stream(req: ChatRequest):
     )
 
 @router.get("/chat/history/{session_id}")
-async def get_history(session_id: str):
-    history = await get_chat_history(session_id)
+async def get_history(session_id: str, current_user: AuthenticatedUser = Depends(get_current_user)):
+    await _assert_session_access(session_id, current_user.id, allow_create=False)
+    history = await get_chat_history(session_id, user_id=current_user.id)
     return {"session_id": session_id, "history": history}
 
 @router.get("/sessions")
-async def get_sessions():
-    sessions = await list_sessions()
+async def get_sessions(current_user: AuthenticatedUser = Depends(get_current_user)):
+    sessions = await list_sessions(user_id=current_user.id)
     return {"sessions": sessions}
 
 
@@ -232,29 +294,49 @@ class SessionRenameRequest(BaseModel):
 
 
 @router.patch("/sessions/{session_id}")
-async def rename_chat_session(session_id: str, req: SessionRenameRequest):
-    success = await rename_session(session_id, req.title)
+async def rename_chat_session(
+    session_id: str,
+    req: SessionRenameRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    await _assert_session_access(session_id, current_user.id, allow_create=False)
+    success = await rename_session(session_id, req.title, user_id=current_user.id)
     if not success:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found.")
     return {"status": "ok", "session_id": session_id, "title": req.title}
 
 
 @router.delete("/sessions/{session_id}")
-async def delete_chat_session(session_id: str):
-    success = await delete_session(session_id)
+async def delete_chat_session(
+    session_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    await _assert_session_access(session_id, current_user.id, allow_create=False)
+    success = await delete_session(session_id, user_id=current_user.id)
     if not success:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found.")
+    try:
+        from app.auth.livekit_control import evict_session_voice_rooms
+
+        await evict_session_voice_rooms(session_id)
+    except Exception:
+        pass
     return {"status": "ok", "session_id": session_id}
 
 
 @router.get("/sources")
-async def get_client_sources():
-    """Client-facing read-only endpoint returning only approved documents."""
-    docs = await list_documents(approved_only=True)
+async def get_client_sources(current_user: AuthenticatedUser = Depends(get_current_user)):
+    """Authenticated read-only endpoint returning approved documents visible to the caller's role."""
+    from app.auth.acl import allowed_visibilities_for_role
+    docs = await list_documents(
+        approved_only=True,
+        allowed_visibilities=allowed_visibilities_for_role(current_user.role),
+    )
     sources = [
         {
             "id": d.get("id"),
             "filename": d.get("filename"),
+            "visibility": d.get("visibility"),
             "chunk_count": d.get("chunk_count", 0),
             "uploaded_at": d.get("uploaded_at"),
         }

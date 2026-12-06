@@ -8,11 +8,56 @@ import logging
 from typing import Optional, Any, Dict
 
 from app.config import settings
-from app.core.database import record_api_usage
+from app.core.database import record_api_usage, record_usage_background
 from app.core.pricing import calculate_cost, extract_gemini_usage
 from livekit.agents import tts, stt, utils, DEFAULT_API_CONNECT_OPTIONS
 
 logger = logging.getLogger("voice_adapters")
+
+# Bounded side-channel cache for Gemini Live thoughts_token_count (never mutates Pydantic metrics)
+_REALTIME_THINKING_TOKENS: Dict[str, int] = {}
+_REALTIME_HOOK_INSTALLED = False
+
+
+def pop_realtime_thinking_tokens(request_id: Optional[str]) -> int:
+    if not request_id:
+        return 0
+    return int(_REALTIME_THINKING_TOKENS.pop(str(request_id), 0) or 0)
+
+
+def install_realtime_thinking_hook() -> None:
+    """Crash-safe hook preserving Gemini Live thoughts_token_count across LiveKit metrics."""
+    global _REALTIME_HOOK_INSTALLED
+    if _REALTIME_HOOK_INSTALLED or not _GEMINI_REALTIME_AVAILABLE:
+        return
+    try:
+        rt_cls = getattr(google_realtime, "RealtimeSession", None)
+        if rt_cls is None or not hasattr(rt_cls, "_handle_usage_metadata"):
+            logger.warning("[GeminiLive] RealtimeSession._handle_usage_metadata not found; thinking token hook skipped.")
+            return
+        orig_handler = rt_cls._handle_usage_metadata
+        if getattr(orig_handler, "_voicerag_thinking_hooked", False):
+            _REALTIME_HOOK_INSTALLED = True
+            return
+
+        def _wrapped_handle_usage_metadata(self, usage_metadata: Any) -> None:
+            try:
+                cur_gen = getattr(self, "_current_generation", None)
+                resp_id = getattr(cur_gen, "response_id", None) if cur_gen is not None else None
+                thoughts = int(getattr(usage_metadata, "thoughts_token_count", 0) or 0)
+                if resp_id and thoughts > 0:
+                    if len(_REALTIME_THINKING_TOKENS) > 1024:
+                        _REALTIME_THINKING_TOKENS.clear()
+                    _REALTIME_THINKING_TOKENS[str(resp_id)] = thoughts
+            except Exception as hook_err:
+                logger.warning(f"[GeminiLive] Failed to capture thoughts_token_count: {hook_err}")
+            return orig_handler(self, usage_metadata)
+
+        _wrapped_handle_usage_metadata._voicerag_thinking_hooked = True  # type: ignore[attr-defined]
+        rt_cls._handle_usage_metadata = _wrapped_handle_usage_metadata
+        _REALTIME_HOOK_INSTALLED = True
+    except Exception as exc:
+        logger.warning(f"[GeminiLive] Could not install thinking token hook safely: {exc}")
 
 # Try importing Google GenAI SDK and LiveKit Google plugin
 try:
@@ -127,6 +172,7 @@ class GeminiTTSAdapter(tts.TTS):
         self._voice = voice or settings.get_tts_voice("en") or "Kore"
         self._api_key = api_key or settings.GEMINI_API_KEY
         self.session_id = session_id or "livekit-session"
+        self.user_id: Optional[str] = None
 
         if not _GENAI_AVAILABLE:
             raise RuntimeError("google-genai package is not installed.")
@@ -247,53 +293,48 @@ class _GeminiTTSChunkedStream(tts.ChunkedStream):
 
                 interaction_usage = getattr(interaction, "usage", None)
                 usage = extract_gemini_usage(interaction_usage) if interaction_usage else {
-                    "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
-                    "audio_input_tokens": 0, "audio_output_tokens": 0, "raw_metadata": {}
+                    "has_usage": False, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
+                    "thinking_tokens": 0, "audio_input_tokens": 0, "audio_output_tokens": 0, "raw_metadata": {}
                 }
-                cost, is_est = calculate_cost(
-                    model_id=adapter._model,
-                    service_type="tts",
-                    input_tokens=usage["input_tokens"],
-                    output_tokens=usage["output_tokens"],
-                    cached_tokens=usage["cached_tokens"],
-                    audio_input_tokens=usage["audio_input_tokens"],
-                    audio_output_tokens=usage["audio_output_tokens"],
-                    audio_duration_seconds=audio_dur,
-                    character_count=len(sentence),
-                )
-                asyncio.create_task(record_api_usage(
+                record_usage_background(
                     request_id=getattr(interaction, "id", None) or req_id,
-                    conversation_id=adapter.session_id or "livekit-session",
-                    service_type="tts",
+                    session_id=adapter.session_id or "livekit-session",
+                    user_id=getattr(adapter, "user_id", None),
+                    channel="voice_modular",
+                    capability="tts",
+                    operation="tts_synthesize",
                     provider=adapter.provider,
                     model_id=adapter._model,
                     input_tokens=usage["input_tokens"],
                     output_tokens=usage["output_tokens"],
                     cached_tokens=usage["cached_tokens"],
+                    thinking_tokens=usage.get("thinking_tokens", 0),
                     audio_input_tokens=usage["audio_input_tokens"],
                     audio_output_tokens=usage["audio_output_tokens"],
                     audio_duration_seconds=audio_dur,
                     character_count=len(sentence),
-                    cost_usd=cost,
-                    is_estimated=is_est,
+                    usage_source="provider_exact" if (usage.get("has_usage") and usage["audio_output_tokens"] > 0) else "estimated",
+                    latency_ms=(time.perf_counter() - t_s0) * 1000 if "t_s0" in locals() else 0.0,
                     status="success",
-                    metadata_json=usage.get("raw_metadata", {})
-                ))
+                    metadata_json=usage.get("raw_metadata", {}),
+                )
 
                 return (pcm, rate, channels)
             except Exception as e:
                 logger.warning(f"Gemini TTS synthesis failed for sentence: '{sentence[:30]}...': {e}")
-                asyncio.create_task(record_api_usage(
+                record_usage_background(
                     request_id=f"{req_id}_err",
-                    conversation_id=adapter.session_id or "livekit-session",
-                    service_type="tts",
+                    session_id=adapter.session_id or "livekit-session",
+                    user_id=getattr(adapter, "user_id", None),
+                    channel="voice_modular",
+                    capability="tts",
+                    operation="tts_synthesize",
                     provider=adapter.provider,
                     model_id=adapter._model,
                     character_count=len(sentence),
                     status="failed",
                     error_message=str(e),
-                    is_estimated=False
-                ))
+                )
                 return None
 
         t_synth0 = time.perf_counter()
@@ -380,6 +421,7 @@ class GeminiLiveTTSAdapter(tts.TTS):
         self._thinking_level = thinking_level or getattr(settings, "GEMINI_LIVE_THINKING_LEVEL", "HIGH")
         self._api_key = api_key or settings.GEMINI_API_KEY
         self.session_id = session_id or "livekit-live-session"
+        self.user_id: Optional[str] = None
 
         if not _GENAI_AVAILABLE:
             raise RuntimeError("google-genai package is not installed.")
@@ -462,6 +504,10 @@ class _GeminiLiveTTSChunkedStream(tts.ChunkedStream):
         emitter_initialized = False
         prebuffer = bytearray()
         PREBUFFER_THRESHOLD = 2400  # 50ms smooth start at 24kHz 16-bit mono PCM
+        t_live_tts0 = time.perf_counter()
+        total_pcm_bytes = 0
+        raw_usage_meta = None
+        req_id = utils.shortuuid()
 
         try:
             async with adapter._client.aio.live.connect(model=adapter._model, config=cfg) as session:
@@ -470,17 +516,20 @@ class _GeminiLiveTTSChunkedStream(tts.ChunkedStream):
                     turn_complete=True
                 )
                 async for response in session.receive():
+                    if getattr(response, "usage_metadata", None):
+                        raw_usage_meta = response.usage_metadata
                     sc = response.server_content
                     if sc and sc.model_turn:
                         for part in sc.model_turn.parts:
                             inline_data = getattr(part, "inline_data", None)
                             if inline_data and inline_data.data:
                                 pcm_chunk = inline_data.data
+                                total_pcm_bytes += len(pcm_chunk)
                                 if not emitter_initialized:
                                     prebuffer.extend(pcm_chunk)
                                     if len(prebuffer) >= PREBUFFER_THRESHOLD:
                                         output_emitter.initialize(
-                                            request_id=utils.shortuuid(),
+                                            request_id=req_id,
                                             sample_rate=24000,
                                             num_channels=1,
                                             mime_type="audio/pcm",
@@ -496,7 +545,7 @@ class _GeminiLiveTTSChunkedStream(tts.ChunkedStream):
             # If audio arrived but was smaller than threshold, push remaining buffer
             if not emitter_initialized and prebuffer:
                 output_emitter.initialize(
-                    request_id=utils.shortuuid(),
+                    request_id=req_id,
                     sample_rate=24000,
                     num_channels=1,
                     mime_type="audio/pcm",
@@ -507,6 +556,31 @@ class _GeminiLiveTTSChunkedStream(tts.ChunkedStream):
 
             if emitter_initialized:
                 output_emitter.flush()
+
+            audio_dur = total_pcm_bytes / (24000.0 * 2.0) if total_pcm_bytes > 0 else 0.0
+            usage = extract_gemini_usage(raw_usage_meta)
+            record_usage_background(
+                request_id=req_id,
+                session_id=adapter.session_id or "livekit-live-session",
+                user_id=getattr(adapter, "user_id", None),
+                channel="voice_modular",
+                capability="tts",
+                operation="tts_synthesize",
+                provider="gemini",
+                model_id=adapter._model,
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                cached_tokens=usage.get("cached_tokens", 0),
+                thinking_tokens=usage.get("thinking_tokens", 0),
+                audio_input_tokens=usage["audio_input_tokens"],
+                audio_output_tokens=usage["audio_output_tokens"],
+                audio_duration_seconds=audio_dur,
+                character_count=len(raw_text),
+                usage_source="provider_exact" if usage["has_usage"] else "estimated",
+                latency_ms=(time.perf_counter() - t_live_tts0) * 1000,
+                status="success",
+                metadata_json=usage.get("raw_metadata", {}),
+            )
         except Exception as e:
             logger.warning(f"Gemini Live WebSocket streaming failed ({e}), falling back to Gemini Flash-Lite TTS.")
             try:

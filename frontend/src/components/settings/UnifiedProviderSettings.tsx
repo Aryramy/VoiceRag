@@ -40,6 +40,7 @@ import {
 import { SecretKeyField } from "@/components/ui/SecretKeyField";
 import { StickySaveBar } from "@/components/ui/StickySaveBar";
 import { Toast } from "@/components/ui/Toast";
+import { authFetch } from "@/lib/apiClient";
 
 interface DiscoveredModel {
   id: string;
@@ -355,7 +356,7 @@ export function UnifiedProviderSettings() {
   const loadSettings = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch("/api/settings");
+      const res = await authFetch("/api/settings");
       if (res.ok) {
         const data = await res.json();
         const flat: Record<string, string> = {};
@@ -460,7 +461,7 @@ export function UnifiedProviderSettings() {
     setIsCheckingStatus(true);
     setLocalStatusError(null);
     try {
-      const res = await fetch("/api/local-llm/status", {
+      const res = await authFetch("/api/local-llm/status", {
         headers: { Accept: "application/json" },
         cache: "no-store",
       });
@@ -518,7 +519,7 @@ export function UnifiedProviderSettings() {
 
   const fetchCatalog = async () => {
     try {
-      const res = await fetch("/api/local-llm/catalog");
+      const res = await authFetch("/api/local-llm/catalog");
       if (res.ok) {
         const data = await res.json();
         if (data.hardware) {
@@ -552,7 +553,7 @@ export function UnifiedProviderSettings() {
 
     try {
       // Step 1: Pull Chat Model
-      const resChat = await fetch("/api/local-llm/pull", {
+      const resChat = await authFetch("/api/local-llm/pull", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -614,7 +615,7 @@ export function UnifiedProviderSettings() {
         model: embedModelToPull,
       });
 
-      const resEmbed = await fetch("/api/local-llm/pull", {
+      const resEmbed = await authFetch("/api/local-llm/pull", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -690,7 +691,7 @@ export function UnifiedProviderSettings() {
   const handleAutoDetectServer = async () => {
     setIsDetecting(true);
     try {
-      const res = await fetch("/api/local-llm/detect", { method: "POST" });
+      const res = await authFetch("/api/local-llm/detect", { method: "POST" });
       const data = await res.json();
       const detectedServer =
         data.servers && Array.isArray(data.servers) && data.servers.length > 0
@@ -740,7 +741,7 @@ export function UnifiedProviderSettings() {
         runtime: formSettings["LOCAL_CHAT_RUNTIME"] || "ollama",
       };
 
-      const res = await fetch("/api/local-llm/test", {
+      const res = await authFetch("/api/local-llm/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -795,7 +796,7 @@ export function UnifiedProviderSettings() {
     if (activeProviderRef.current !== prov) return [];
     setLoadingLlm(true);
     try {
-      const res = await fetch(`/api/providers/${prov}/models?capability=llm`);
+      const res = await authFetch(`/api/providers/${prov}/models?capability=llm`);
       if (activeProviderRef.current !== prov) return [];
       if (res.ok) {
         const data = await res.json();
@@ -840,7 +841,7 @@ export function UnifiedProviderSettings() {
     }
     setLoadingTts(true);
     try {
-      const res = await fetch(`/api/providers/${prov}/models?capability=tts`);
+      const res = await authFetch(`/api/providers/${prov}/models?capability=tts`);
       if (res.ok) {
         const data = await res.json();
         const models: DiscoveredModel[] = data.models || [];
@@ -887,7 +888,7 @@ export function UnifiedProviderSettings() {
     }
     setLoadingVoices(true);
     try {
-      const res = await fetch(`/api/providers/${prov}/voices?model=${encodeURIComponent(model)}`);
+      const res = await authFetch(`/api/providers/${prov}/voices?model=${encodeURIComponent(model)}`);
       if (res.ok) {
         const data = await res.json();
         const fetchedVoices: DiscoveredVoice[] = Array.isArray(data)
@@ -1032,7 +1033,7 @@ export function UnifiedProviderSettings() {
         base_url: currentProviderMeta.baseUrlEnv ? formSettings[currentProviderMeta.baseUrlEnv] : undefined,
       };
 
-      const res = await fetch("/api/providers/test", {
+      const res = await authFetch("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -1098,7 +1099,7 @@ export function UnifiedProviderSettings() {
         api_key: formSettings[keyEnvName] || undefined,
       };
 
-      const res = await fetch("/api/providers/test", {
+      const res = await authFetch("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -1145,7 +1146,7 @@ export function UnifiedProviderSettings() {
       const liveVoice = formSettings["GEMINI_LIVE_VOICE"] || "Charon";
       const thinkingLvl = formSettings["GEMINI_LIVE_THINKING_LEVEL"] || "HIGH";
 
-      const res = await fetch("/api/providers/test", {
+      const res = await authFetch("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1184,7 +1185,7 @@ export function UnifiedProviderSettings() {
     }
 
     try {
-      const res = await fetch("/api/settings/reset-prompt", { method: "POST" });
+      const res = await authFetch("/api/settings/reset-prompt", { method: "POST" });
       if (res.ok) {
         setFormSettings((prev) => ({
           ...prev,
@@ -1311,7 +1312,7 @@ export function UnifiedProviderSettings() {
       if (formSettings["TTS_VOICE_HI"]) payload["TTS_VOICE_HI"] = formSettings["TTS_VOICE_HI"];
       if (formSettings["TTS_VOICE_AR"]) payload["TTS_VOICE_AR"] = formSettings["TTS_VOICE_AR"];
 
-      const res = await fetch("/api/settings", {
+      const res = await authFetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ settings: payload }),

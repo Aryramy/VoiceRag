@@ -28,6 +28,8 @@ import {
 } from "lucide-react";
 import { AudioDeviceResilience } from "@/components/AudioDeviceResilience";
 import { useLiveKitSession } from "@/hooks/useLiveKitSession";
+import { useAuth } from "@/context/AuthContext";
+import { authFetch } from "@/lib/apiClient";
 import {
   ClientSidebar,
   SourcesDrawer,
@@ -78,6 +80,7 @@ const STARTER_PROMPTS = [
 ];
 
 export default function ClientWorkspacePage() {
+  const { user, isLoading: authLoading, isAuthenticated, isAdmin } = useAuth();
   const { token, url, isLoading: isConnectingVoice, error: voiceError, connect, disconnect, setError } =
     useLiveKitSession();
 
@@ -100,22 +103,34 @@ export default function ClientWorkspacePage() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const isUserDisconnectingRef = useRef<boolean>(false);
   const noticeTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const localUnsavedSessionRef = useRef<string | null>(null);
 
-  // Initialize or restore active session
+  const sessionStorageKey = user?.id ? `voicerag_active_session_id_${user.id}` : "voicerag_active_session_id";
+
+  // Initialize or restore active session scoped to the authenticated user
   useEffect(() => {
-    const saved = localStorage.getItem("voicerag_active_session_id");
+    if (authLoading || !isAuthenticated || !user?.id) {
+      setSessionId("");
+      setMessages([]);
+      setSessions([]);
+      return;
+    }
+    const saved = localStorage.getItem(sessionStorageKey);
     if (saved) {
       setSessionId(saved);
     } else {
       const newId = `session-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      localUnsavedSessionRef.current = newId;
       setSessionId(newId);
-      localStorage.setItem("voicerag_active_session_id", newId);
+      localStorage.setItem(sessionStorageKey, newId);
     }
-  }, []);
+  }, [authLoading, isAuthenticated, user?.id, sessionStorageKey]);
 
-  // Fetch approved sources count and effective voice status
+  // Fetch approved sources count (all roles) and effective voice status (admin-only settings endpoint)
   useEffect(() => {
-    fetch("/api/sources")
+    if (authLoading || !isAuthenticated) return;
+
+    authFetch("/api/sources")
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data && Array.isArray(data.sources)) {
@@ -124,22 +139,25 @@ export default function ClientWorkspacePage() {
       })
       .catch((err) => console.error("Failed to load sources count:", err));
 
-    fetch("/api/settings")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.effective?.effective_voice_provider === "disabled") {
-          setIsVoiceDisabled(true);
-        } else {
-          setIsVoiceDisabled(false);
-        }
-      })
-      .catch(() => {});
-  }, []);
+    if (isAdmin) {
+      authFetch("/api/settings")
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data?.effective?.effective_voice_provider === "disabled") {
+            setIsVoiceDisabled(true);
+          } else {
+            setIsVoiceDisabled(false);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [authLoading, isAuthenticated, isAdmin]);
 
   // Fetch sessions list
   const refreshSessions = useCallback(async () => {
+    if (authLoading || !isAuthenticated) return;
     try {
-      const res = await fetch("/api/chat");
+      const res = await authFetch("/api/chat");
       if (res.ok) {
         const data = await res.json();
         setSessions(data.sessions || []);
@@ -147,7 +165,7 @@ export default function ClientWorkspacePage() {
     } catch (err) {
       console.error("Failed to load sessions:", err);
     }
-  }, []);
+  }, [authLoading, isAuthenticated]);
 
   useEffect(() => {
     refreshSessions();
@@ -155,9 +173,21 @@ export default function ClientWorkspacePage() {
 
   // Load chat history whenever sessionId changes
   const loadChatHistory = useCallback(async (sid: string) => {
-    if (!sid) return;
+    if (!sid || authLoading || !isAuthenticated) return;
+    if (localUnsavedSessionRef.current === sid) {
+      setMessages([]);
+      return;
+    }
     try {
-      const res = await fetch(`/api/chat?session_id=${encodeURIComponent(sid)}`);
+      const res = await authFetch(`/api/chat?session_id=${encodeURIComponent(sid)}`);
+      if (res.status === 403 || res.status === 404) {
+        const freshId = `session-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+        localUnsavedSessionRef.current = freshId;
+        localStorage.setItem(sessionStorageKey, freshId);
+        setSessionId(freshId);
+        setMessages([]);
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         if (data && Array.isArray(data.history)) {
@@ -184,7 +214,7 @@ export default function ClientWorkspacePage() {
     } catch (err) {
       console.error("Failed to load chat history:", err);
     }
-  }, []);
+  }, [authLoading, isAuthenticated, sessionStorageKey]);
 
   useEffect(() => {
     if (sessionId) {
@@ -216,48 +246,68 @@ export default function ClientWorkspacePage() {
       if (failure === MediaDeviceFailure.PermissionDenied) {
         showDeviceNotice(`${label} access denied. Please verify browser permissions.`);
       } else if (failure === MediaDeviceFailure.NotFound) {
-        showDeviceNotice(`${label} not found — switched to default.`);
+        showDeviceNotice(`${label} not found — please connect an audio device.`);
       } else if (failure === MediaDeviceFailure.DeviceInUse) {
-        showDeviceNotice(`${label} in use by another application.`);
+        showDeviceNotice(`${label} is in use by another application.`);
       } else {
-        showDeviceNotice("Audio device changed — switched to system default");
+        setError(`${label} could not be initialized. Please check your microphone/speaker settings.`);
       }
     },
-    [showDeviceNotice]
+    [showDeviceNotice, setError]
   );
 
   const handleRoomError = useCallback(
     (err: Error) => {
       console.error("LiveKit Room Error:", err);
       const msg = err?.message || "";
+      const lowerMsg = msg.toLowerCase();
+      const errName = err?.name || "";
 
       if (
         msg.includes("Failed due to shutdown") ||
-        msg.toLowerCase().includes("shutdown") ||
+        lowerMsg.includes("shutdown") ||
         isUserDisconnectingRef.current
       ) {
         return;
       }
 
-      const mediaFailure = MediaDeviceFailure.getFailure(err);
-      if (mediaFailure) {
-        handleMediaDeviceFailure(mediaFailure);
-        return;
-      }
+      // Check connection/signaling errors before media failure inspection because
+      // LiveKit's MediaDeviceFailure.getFailure(err) returns MediaDeviceFailure.Other
+      // for any generic Error with a .name property (including ConnectionError).
+      const isConnectionError =
+        errName === "ConnectionError" ||
+        lowerMsg.includes("signal connection") ||
+        lowerMsg.includes("failed to fetch") ||
+        lowerMsg.includes("connection refused") ||
+        lowerMsg.includes("serverunreachable");
 
-      const errName = err?.name || "";
-      if (
-        errName === "NotFoundError" ||
-        errName === "NotReadableError" ||
-        errName === "OverconstrainedError" ||
-        errName === "TrackStartError" ||
-        errName === "NotAllowedError" ||
-        msg.toLowerCase().includes("device not found") ||
-        msg.toLowerCase().includes("could not start audio source") ||
-        msg.toLowerCase().includes("device in use")
-      ) {
-        handleMediaDeviceFailure(undefined);
-        return;
+      if (!isConnectionError) {
+        const mediaFailure = MediaDeviceFailure.getFailure(err);
+        if (
+          mediaFailure === MediaDeviceFailure.PermissionDenied ||
+          mediaFailure === MediaDeviceFailure.NotFound ||
+          mediaFailure === MediaDeviceFailure.DeviceInUse
+        ) {
+          handleMediaDeviceFailure(mediaFailure);
+          return;
+        }
+
+        if (
+          errName === "OverconstrainedError" ||
+          errName === "AbortError" ||
+          lowerMsg.includes("device not found") ||
+          lowerMsg.includes("could not start audio source") ||
+          lowerMsg.includes("device in use")
+        ) {
+          if (lowerMsg.includes("device not found")) {
+            handleMediaDeviceFailure(MediaDeviceFailure.NotFound);
+          } else if (lowerMsg.includes("device in use") || lowerMsg.includes("could not start audio source")) {
+            handleMediaDeviceFailure(MediaDeviceFailure.DeviceInUse);
+          } else {
+            handleMediaDeviceFailure(undefined);
+          }
+          return;
+        }
       }
 
       setError(
@@ -278,24 +328,26 @@ export default function ClientWorkspacePage() {
   // New Chat
   const handleNewChat = useCallback(() => {
     const newId = `session-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    localUnsavedSessionRef.current = newId;
     setSessionId(newId);
-    localStorage.setItem("voicerag_active_session_id", newId);
+    localStorage.setItem(sessionStorageKey, newId);
     setMessages([]);
     setInputValue("");
     refreshSessions();
-  }, [refreshSessions]);
+  }, [refreshSessions, sessionStorageKey]);
 
   // Select session
   const handleSelectSession = useCallback((id: string) => {
+    localUnsavedSessionRef.current = null;
     setSessionId(id);
-    localStorage.setItem("voicerag_active_session_id", id);
-  }, []);
+    localStorage.setItem(sessionStorageKey, id);
+  }, [sessionStorageKey]);
 
   // Rename session
   const handleRenameSession = useCallback(
     async (id: string, newTitle: string) => {
       try {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+        const res = await authFetch(`/api/sessions/${encodeURIComponent(id)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ title: newTitle }),
@@ -314,7 +366,7 @@ export default function ClientWorkspacePage() {
   const handleDeleteSession = useCallback(
     async (id: string) => {
       try {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+        const res = await authFetch(`/api/sessions/${encodeURIComponent(id)}`, {
           method: "DELETE",
         });
         if (res.ok) {
@@ -337,9 +389,10 @@ export default function ClientWorkspacePage() {
     if (!text || isGenerating) return;
 
     const currentSid = sessionId || `session-${Date.now()}`;
+    localUnsavedSessionRef.current = null;
     if (!sessionId) {
       setSessionId(currentSid);
-      localStorage.setItem("voicerag_active_session_id", currentSid);
+      localStorage.setItem(sessionStorageKey, currentSid);
     }
 
     const userMsg: ChatMessage = {
@@ -354,7 +407,7 @@ export default function ClientWorkspacePage() {
     setIsGenerating(true);
 
     try {
-      const res = await fetch("/api/chat", {
+      const res = await authFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -501,6 +554,14 @@ export default function ClientWorkspacePage() {
     },
     []
   );
+
+  if (authLoading || !isAuthenticated) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-canvas text-content-muted text-xs">
+        Verifying workspace session...
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-canvas text-content-primary">
@@ -681,6 +742,7 @@ export default function ClientWorkspacePage() {
                       ) : (
                         <MarkdownRenderer
                           content={msg.content}
+                          citations={msg.citations}
                           onCitationClick={(idx) => handleCitationClick(msg.citations, idx)}
                         />
                       )}

@@ -16,7 +16,12 @@ env/
 __pycache__/
 .pytest_cache/
 
-# SQLite Database
+# SQLite Database & Auth Data
+data/
+!data/knowledge_base/
+data/*.db
+data/*.db-shm
+data/*.db-wal
 *.db
 *.db-shm
 *.db-wal

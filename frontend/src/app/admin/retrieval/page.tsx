@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { StickySaveBar } from "@/components/ui/StickySaveBar";
 import { Toast } from "@/components/ui/Toast";
+import { authFetch } from "@/lib/apiClient";
 
 interface RetrievalSettings {
   RERANKER_GATE_THRESHOLD: number;
@@ -46,7 +47,7 @@ export default function AdminRetrievalPage() {
   const fetchSettings = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch("/api/admin/settings");
+      const res = await authFetch("/api/admin/settings");
       if (res.ok) {
         const data = await res.json();
         const loaded: RetrievalSettings = {
@@ -83,7 +84,7 @@ export default function AdminRetrievalPage() {
         ENABLE_GATE_3: String(settings.ENABLE_GATE_3),
       };
 
-      const res = await fetch("/api/admin/settings", {
+      const res = await authFetch("/api/admin/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),

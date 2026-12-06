@@ -120,3 +120,41 @@ body {
 .transition-surface {
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
+
+/* Post-interaction form validation (modern-web-guidance: validate-input-after-interaction) */
+:is(input:user-invalid, select:user-invalid, textarea:user-invalid) {
+  border-color: var(--danger) !important;
+}
+
+:is(input:user-valid, textarea:user-valid).validate-on-interact {
+  border-color: var(--success);
+}
+
+.field-error-msg {
+  display: none;
+  color: var(--danger);
+  font-size: 0.75rem;
+  margin-top: 0.25rem;
+}
+
+input:user-invalid + .field-error-msg,
+.field:has(input:user-invalid) .field-error-msg {
+  display: block;
+}
+
+/* Native <dialog> scroll containment (modern-web-guidance: dialog) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Responsive container-queried data table wrapper (modern-web-guidance: responsive-table) */
+.responsive-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+}

@@ -3,6 +3,7 @@
 import React, { useState, useCallback } from "react";
 import { useDropzone } from "react-dropzone";
 import { UploadCloud, FileText, CheckCircle2, AlertCircle, Loader2 } from "lucide-react";
+import { authFetch } from "@/lib/apiClient";
 
 interface DocumentUploaderProps {
   onUploadComplete?: () => void;
@@ -23,7 +24,7 @@ export function DocumentUploader({ onUploadComplete }: DocumentUploaderProps) {
     setStatusMessage(null);
 
     try {
-      const response = await fetch("/api/upload", {
+      const response = await authFetch("/api/upload", {
         method: "POST",
         body: formData,
       });

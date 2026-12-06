@@ -5,13 +5,14 @@ Provides POST /api/internal-route for low-latency out-of-process semantic routin
 
 import logging
 from typing import Optional
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
+from app.auth.internal_service import require_internal_service
 from app.core.semantic_router import get_semantic_router
 
 logger = logging.getLogger("internal_router")
-router = APIRouter(prefix="/api", tags=["InternalRouting"])
+router = APIRouter(prefix="/api", tags=["InternalRouting"], dependencies=[Depends(require_internal_service)])
 
 
 class InternalRouteRequest(BaseModel):

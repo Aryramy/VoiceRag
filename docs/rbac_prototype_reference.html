@@ -1,0 +1,2813 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoiceRAG RBAC Prototype v2 (with Invite & Onboarding Flow)</title>
+  <style>
+    /* =========================================================================
+       1. DESIGN TOKENS & FUTURISTIC DARK GLASSMORPHIC FOUNDATION (NO CDN)
+       ========================================================================= */
+    :root {
+      --bg-obsidian: #050812;
+      --bg-slate: #0b1120;
+      --glass-bg: rgba(15, 23, 42, 0.72);
+      --glass-card: rgba(24, 34, 56, 0.56);
+      --glass-card-hover: rgba(30, 44, 72, 0.74);
+      --border-subtle: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+
+      --cyan: #22d3ee;
+      --cyan-soft: rgba(34, 211, 238, 0.14);
+      --cyan-border: rgba(34, 211, 238, 0.38);
+
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.16);
+      --violet-border: rgba(167, 139, 250, 0.42);
+
+      --emerald: #34d399;
+      --emerald-soft: rgba(52, 211, 153, 0.15);
+      --emerald-border: rgba(52, 211, 153, 0.4);
+
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.15);
+      --amber-border: rgba(251, 191, 36, 0.4);
+
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.16);
+      --rose-border: rgba(251, 113, 133, 0.45);
+
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --radius-xl: 20px;
+      --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      background-color: var(--bg-obsidian);
+      background-image:
+        radial-gradient(circle at 12% 12%, rgba(34, 211, 238, 0.10), transparent 34%),
+        radial-gradient(circle at 86% 14%, rgba(167, 139, 250, 0.11), transparent 36%),
+        radial-gradient(circle at 50% 92%, rgba(52, 211, 153, 0.06), transparent 42%);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Scrollbars */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: rgba(15, 23, 42, 0.35); }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.45); }
+
+    /* Surfaces */
+    .glass-panel {
+      background: var(--glass-bg);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      box-shadow: 0 10px 34px rgba(0, 0, 0, 0.32);
+    }
+
+    .glass-card {
+      background: var(--glass-card);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+
+    .mono { font-family: var(--font-mono); }
+    .muted { color: var(--text-secondary); }
+    .dim { color: var(--text-muted); }
+
+    /* =========================================================================
+       2. TOP NAVIGATION BAR
+       ========================================================================= */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(7, 11, 24, 0.85);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 10px 18px;
+    }
+
+    .topbar-inner {
+      max-width: 1580px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .logo-mark {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      font-size: 15px;
+      color: #fff;
+    }
+
+    .logo-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #22d3ee, #7c3aed);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 0 18px rgba(34, 211, 238, 0.28);
+      flex-shrink: 0;
+    }
+
+    .identity-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid var(--border-subtle);
+      font-size: 12px;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .dot-cyan { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
+    .dot-violet { background: var(--violet); box-shadow: 0 0 8px var(--violet); }
+    .dot-emerald { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+    .dot-rose { background: var(--rose); box-shadow: 0 0 8px var(--rose); }
+    .dot-slate { background: var(--text-muted); }
+
+    /* Prototype Nav Strip */
+    .proto-nav-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 6px;
+      border-radius: 14px;
+      background: rgba(15, 23, 42, 0.8);
+      border: 1px dashed rgba(251, 191, 36, 0.35);
+      overflow-x: auto;
+      max-width: 100%;
+    }
+
+    .proto-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--amber-soft);
+      color: var(--amber);
+      border: 1px solid var(--amber-border);
+      white-space: nowrap;
+    }
+
+    .nav-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-secondary);
+      padding: 6px 11px;
+      border-radius: 9px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: all 0.18s ease;
+    }
+    .nav-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.06); }
+    .nav-btn.active {
+      color: #fff;
+      font-weight: 600;
+      background: linear-gradient(135deg, rgba(34, 211, 238, 0.22), rgba(167, 139, 250, 0.22));
+      border-color: var(--cyan-border);
+    }
+
+    /* =========================================================================
+       3. BADGES, BUTTONS, INPUTS, TABLES
+       ========================================================================= */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .badge-cyan { background: var(--cyan-soft); color: var(--cyan); border-color: var(--cyan-border); }
+    .badge-violet { background: var(--violet-soft); color: var(--violet); border-color: var(--violet-border); }
+    .badge-emerald { background: var(--emerald-soft); color: var(--emerald); border-color: var(--emerald-border); }
+    .badge-amber { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
+    .badge-rose { background: var(--rose-soft); color: var(--rose); border-color: var(--rose-border); }
+    .badge-slate { background: rgba(148, 163, 184, 0.12); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.25); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 9px 14px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      border: 1px solid var(--border-subtle);
+      background: rgba(30, 41, 59, 0.82);
+      color: var(--text-primary);
+      transition: all 0.18s ease;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { background: rgba(51, 65, 85, 0.9); border-color: var(--border-strong); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-sm { padding: 6px 10px; font-size: 11.5px; border-radius: 8px; }
+    .btn-xs { padding: 4px 8px; font-size: 11px; border-radius: 7px; }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #06b6d4, #7c3aed);
+      border-color: rgba(34, 211, 238, 0.45);
+      color: #fff;
+      box-shadow: 0 6px 20px rgba(6, 182, 212, 0.22);
+    }
+    .btn-primary:hover:not(:disabled) {
+      filter: brightness(1.1);
+      box-shadow: 0 8px 24px rgba(6, 182, 212, 0.34);
+    }
+
+    .btn-cyan { background: var(--cyan-soft); color: var(--cyan); border-color: var(--cyan-border); }
+    .btn-cyan:hover:not(:disabled) { background: rgba(34, 211, 238, 0.24); }
+
+    .btn-violet { background: var(--violet-soft); color: var(--violet); border-color: var(--violet-border); }
+    .btn-violet:hover:not(:disabled) { background: rgba(167, 139, 250, 0.26); }
+
+    .btn-emerald { background: var(--emerald-soft); color: var(--emerald); border-color: var(--emerald-border); }
+    .btn-emerald:hover:not(:disabled) { background: rgba(52, 211, 153, 0.25); }
+
+    .btn-rose { background: var(--rose-soft); color: var(--rose); border-color: var(--rose-border); }
+    .btn-rose:hover:not(:disabled) { background: rgba(251, 113, 133, 0.26); }
+
+    .btn-ghost { background: transparent; border-color: transparent; color: var(--text-secondary); }
+    .btn-ghost:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); color: #fff; }
+
+    .field-label {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 5px;
+    }
+
+    .input, .select, .textarea {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(6, 10, 22, 0.85);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 13px;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .input:focus, .select:focus, .textarea:focus {
+      outline: none;
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14);
+    }
+    .input:read-only {
+      opacity: 0.72;
+      background: rgba(15, 23, 42, 0.65);
+    }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-subtle);
+      background: rgba(6, 10, 22, 0.6);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 12px;
+    }
+    thead th {
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-secondary);
+      background: rgba(15, 23, 42, 0.9);
+      border-bottom: 1px solid var(--border-subtle);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 10px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      vertical-align: middle;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
+
+    /* =========================================================================
+       4. LAYOUT CONTAINERS
+       ========================================================================= */
+    .main-shell {
+      flex: 1;
+      width: 100%;
+      max-width: 1580px;
+      margin: 0 auto;
+      padding: 18px 18px 96px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .login-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+      gap: 20px;
+      max-width: 1120px;
+      width: 100%;
+      margin: 14px auto;
+      align-items: start;
+    }
+
+    .workspace-grid {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr);
+      gap: 16px;
+      flex: 1;
+      min-height: 620px;
+    }
+
+    @media (max-width: 960px) {
+      .login-grid, .workspace-grid, .grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* =========================================================================
+       5. VOICE ORB, WAVEFORM & CHAT UI
+       ========================================================================= */
+    @keyframes orbIdle {
+      0%, 100% { transform: scale(1); box-shadow: 0 0 36px rgba(34, 211, 238, 0.34), inset 0 0 24px rgba(167, 139, 250, 0.36); }
+      50% { transform: scale(1.05); box-shadow: 0 0 58px rgba(34, 211, 238, 0.56), inset 0 0 36px rgba(167, 139, 250, 0.58); }
+    }
+    @keyframes orbListening {
+      0%, 100% { transform: scale(1.05); box-shadow: 0 0 46px rgba(52, 211, 153, 0.65), 0 0 84px rgba(34, 211, 238, 0.35); }
+      50% { transform: scale(1.13); box-shadow: 0 0 72px rgba(52, 211, 153, 0.9), 0 0 110px rgba(34, 211, 238, 0.55); }
+    }
+    @keyframes orbSpeaking {
+      0%, 100% { transform: scale(1.04); box-shadow: 0 0 52px rgba(34, 211, 238, 0.78), 0 0 92px rgba(167, 139, 250, 0.45); }
+      50% { transform: scale(1.14); box-shadow: 0 0 84px rgba(34, 211, 238, 0.95), 0 0 120px rgba(167, 139, 250, 0.7); }
+    }
+
+    .voice-orb {
+      width: 122px;
+      height: 122px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      position: relative;
+      transition: transform 0.2s ease;
+      background: radial-gradient(circle at 32% 28%, #a5f3fc 0%, #0891b2 42%, #4c1d95 85%, #1e1b4b 100%);
+      animation: orbIdle 3.8s ease-in-out infinite;
+    }
+    .voice-orb.admin-orb {
+      background: radial-gradient(circle at 32% 28%, #ddd6fe 0%, #7c3aed 44%, #0e7490 86%, #1e1b4b 100%);
+    }
+    .voice-orb.listening {
+      background: radial-gradient(circle at 32% 28%, #a7f3d0 0%, #10b981 45%, #0e7490 88%);
+      animation: orbListening 0.9s ease-in-out infinite;
+    }
+    .voice-orb.speaking {
+      background: radial-gradient(circle at 32% 28%, #cffafe 0%, #22d3ee 40%, #8b5cf6 82%);
+      animation: orbSpeaking 0.75s ease-in-out infinite;
+    }
+
+    @keyframes barPulse {
+      0%, 100% { height: 6px; }
+      50% { height: 26px; }
+    }
+    .waveform {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 28px;
+    }
+    .wave-bar {
+      width: 3.5px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--cyan);
+      opacity: 0.75;
+    }
+    .waveform.active .wave-bar {
+      animation: barPulse 0.6s ease-in-out infinite;
+      opacity: 1;
+    }
+
+    .chat-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 230px;
+      max-height: 410px;
+    }
+
+    .msg-row { display: flex; }
+    .msg-row.user { justify-content: flex-end; }
+    .msg-row.assistant { justify-content: flex-start; }
+
+    .msg-bubble {
+      max-width: 82%;
+      padding: 11px 14px;
+      border-radius: 14px;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .msg-bubble.user {
+      background: rgba(34, 211, 238, 0.16);
+      border: 1px solid var(--cyan-border);
+      color: #fff;
+      border-bottom-right-radius: 4px;
+    }
+    .msg-bubble.assistant {
+      background: rgba(30, 41, 59, 0.7);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      border-bottom-left-radius: 4px;
+    }
+    .msg-bubble.abstain {
+      background: rgba(136, 19, 55, 0.28);
+      border: 1px solid var(--rose-border);
+      color: #ffe4e6;
+    }
+
+    .debug-pill {
+      margin-top: 8px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--violet-border);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: #ddd6fe;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    /* Toggle Switch */
+    .switch-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px 4px 6px;
+      border-radius: 999px;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      transition: all 0.2s ease;
+    }
+    .switch-btn.public {
+      background: var(--emerald-soft);
+      border-color: var(--emerald-border);
+      color: var(--emerald);
+    }
+    .switch-btn.admin_only {
+      background: var(--violet-soft);
+      border-color: var(--violet-border);
+      color: var(--violet);
+    }
+    .switch-knob {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    /* Password Strength Bar */
+    .strength-track {
+      height: 6px;
+      background: rgba(255, 255, 255, 0.08);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .strength-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      transition: width 0.22s ease, background-color 0.22s ease;
+    }
+
+    /* Admin Subnav */
+    .subnav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px;
+      border-radius: var(--radius-md);
+      background: rgba(10, 16, 32, 0.72);
+      border: 1px solid var(--border-subtle);
+    }
+    .subnav-btn {
+      padding: 8px 13px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      transition: all 0.16s ease;
+    }
+    .subnav-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.05); }
+    .subnav-btn.active {
+      background: var(--violet-soft);
+      border-color: var(--violet-border);
+      color: #fff;
+    }
+
+    /* =========================================================================
+       6. COLLAPSIBLE LIVE BACKEND TRACE DRAWER (SLIDE-UP BOTTOM DRAWER)
+       ========================================================================= */
+    .trace-drawer {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 60;
+      background: rgba(7, 11, 24, 0.96);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border-top: 1px solid var(--cyan-border);
+      box-shadow: 0 -16px 50px rgba(0, 0, 0, 0.7);
+      transform: translateY(100%);
+      transition: transform 0.26s cubic-bezier(0.16, 1, 0.3, 1);
+      max-height: 46vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .trace-drawer.open { transform: translateY(0); }
+
+    .trace-header {
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .trace-body {
+      overflow-y: auto;
+      padding: 10px 18px 16px;
+      max-width: 1580px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    /* Toasts */
+    .toast-stack {
+      position: fixed;
+      top: 68px;
+      right: 18px;
+      z-index: 80;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 360px;
+      width: calc(100vw - 36px);
+      pointer-events: none;
+    }
+    @keyframes toastIn {
+      from { opacity: 0; transform: translateX(28px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    .toast {
+      pointer-events: auto;
+      padding: 11px 14px;
+      border-radius: 12px;
+      background: rgba(11, 17, 32, 0.96);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-lg);
+      animation: toastIn 0.22s ease-out;
+    }
+    .toast.success { border-color: var(--emerald-border); }
+    .toast.error { border-color: var(--rose-border); }
+    .toast.warn { border-color: var(--amber-border); }
+    .toast.info { border-color: var(--cyan-border); }
+
+    /* Code Preview */
+    .code-box {
+      margin: 0;
+      padding: 14px;
+      border-radius: 12px;
+      background: rgba(4, 7, 16, 0.92);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: #a7f3d0;
+      overflow-x: auto;
+    }
+
+    /* Helper spacing */
+    .flex { display: flex; }
+    .flex-col { display: flex; flex-direction: column; }
+    .items-center { align-items: center; }
+    .justify-between { justify-content: space-between; }
+    .flex-wrap { flex-wrap: wrap; }
+    .gap-2 { gap: 8px; }
+    .gap-3 { gap: 12px; }
+    .gap-4 { gap: 16px; }
+    .p-4 { padding: 16px; }
+    .p-5 { padding: 20px; }
+    .p-6 { padding: 24px; }
+    .mt-2 { margin-top: 8px; }
+    .mt-3 { margin-top: 12px; }
+    .mt-4 { margin-top: 16px; }
+    .mb-2 { margin-bottom: 8px; }
+    .mb-3 { margin-bottom: 12px; }
+    .w-full { width: 100%; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  </style>
+</head>
+<body>
+
+  <!-- ==================== TOP NAVIGATION BAR ==================== -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <!-- Left: Brand + Active Auth Pill -->
+      <div class="brand-group">
+        <div class="logo-mark">
+          <span class="logo-icon">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="23"/>
+              <line x1="8" y1="23" x2="16" y2="23"/>
+            </svg>
+          </span>
+          <span id="brand-name-text">VoiceRAG</span>
+          <span class="badge badge-cyan">v2 Blueprint</span>
+        </div>
+        <div id="top-identity-pill" class="identity-pill"></div>
+      </div>
+
+      <!-- Center: Prototype Navigation Switcher -->
+      <nav class="proto-nav-wrap" aria-label="Prototype View Switcher">
+        <span class="proto-tag">PROTOTYPE NAV</span>
+        <button class="nav-btn" id="nav-login" onclick="navigateTo('login')">Login</button>
+        <button class="nav-btn" id="nav-accept-invite" onclick="navigateTo('accept-invite')">
+          Accept Invite
+          <span id="nav-invite-badge" class="badge badge-emerald" style="display:none; padding: 1px 6px;">0</span>
+        </button>
+        <button class="nav-btn" id="nav-workspace" onclick="navigateTo('workspace')">Active Workspace</button>
+        <button class="nav-btn" id="nav-db" onclick="navigateTo('db')">SQLite DB Inspector</button>
+      </nav>
+
+      <!-- Right: Live Backend Trace Toggle -->
+      <div class="flex items-center gap-2">
+        <button class="btn btn-sm btn-cyan mono" onclick="toggleTraceDrawer()">
+          <span class="dot dot-cyan"></span>
+          <span>Backend Trace</span>
+          <span id="trace-count-badge" class="badge badge-slate" style="padding: 1px 6px;">0</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN WORKSPACE ROOT ==================== -->
+  <main id="app-root" class="main-shell"></main>
+
+  <!-- ==================== COLLAPSIBLE LIVE BACKEND TRACE DRAWER ==================== -->
+  <aside id="trace-drawer" class="trace-drawer" aria-label="Live Backend Trace">
+    <div class="trace-header">
+      <div class="flex items-center gap-2 flex-wrap">
+        <span class="badge badge-cyan">LIVE BACKEND TRACE</span>
+        <span class="mono muted" style="font-size: 11.5px;">Simulated FastAPI Middleware, Cookie Auth, RBAC &amp; Pre-Retrieval Filter Stream</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button class="btn btn-xs" onclick="clearTrace()">Clear Trace</button>
+        <button class="btn btn-xs btn-ghost" onclick="toggleTraceDrawer(false)" title="Close Drawer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="trace-body" id="trace-body"></div>
+  </aside>
+
+  <!-- ==================== TOAST NOTIFICATION STACK ==================== -->
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <!-- ==================== APPLICATION ENGINE (VANILLA JS) ==================== -->
+  <script>
+    /* =========================================================================
+       1. CRYPTO HELPERS: REAL SHA-256 (Web Crypto + Pure-JS Fallback) & ARGON2ID SIM
+       ========================================================================= */
+    function sha256Fallback(ascii) {
+      function rightRotate(v, amt) { return (v >>> amt) | (v << (32 - amt)); }
+      const maxWord = Math.pow(2, 32);
+      let result = '';
+      const words = [];
+      const asciiBitLength = ascii.length * 8;
+      let hash = sha256Fallback.h = sha256Fallback.h || [];
+      const k = sha256Fallback.k = sha256Fallback.k || [];
+      let primeCounter = k.length;
+      const isComposite = {};
+      for (let candidate = 2; primeCounter < 64; candidate++) {
+        if (!isComposite[candidate]) {
+          for (let i = 0; i < 313; i += candidate) isComposite[i] = candidate;
+          hash[primeCounter] = (Math.pow(candidate, 0.5) * maxWord) | 0;
+          k[primeCounter++] = (Math.pow(candidate, 1 / 3) * maxWord) | 0;
+        }
+      }
+      ascii += '\x80';
+      while (ascii.length % 64 - 56) ascii += '\x00';
+      for (let i = 0; i < ascii.length; i++) {
+        const j = ascii.charCodeAt(i);
+        words[i >> 2] |= j << ((3 - i) % 4) * 8;
+      }
+      words[words.length] = (asciiBitLength / maxWord) | 0;
+      words[words.length] = asciiBitLength;
+      const h = hash.slice(0, 8);
+      for (let j = 0; j < words.length;) {
+        const w = words.slice(j, j += 16);
+        const oldHash = h.slice(0);
+        for (let i = 0; i < 64; i++) {
+          const w15 = w[i - 15], w2 = w[i - 2];
+          const a = h[0], e = h[4];
+          const temp1 = h[7]
+            + (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25))
+            + ((e & h[5]) ^ ((~e) & h[6]))
+            + k[i]
+            + (w[i] = (i < 16) ? w[i] : (
+              w[i - 16]
+              + (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3))
+              + w[i - 7]
+              + (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))
+            ) | 0);
+          const temp2 = (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22))
+            + ((a & h[1]) ^ (a & h[2]) ^ (h[1] & h[2]));
+          h[7] = h[6]; h[6] = h[5]; h[5] = h[4]; h[4] = (h[3] + temp1) | 0;
+          h[3] = h[2]; h[2] = h[1]; h[1] = h[0]; h[0] = (temp1 + temp2) | 0;
+        }
+        for (let i = 0; i < 8; i++) h[i] = (h[i] + oldHash[i]) | 0;
+      }
+      for (let i = 0; i < 8; i++) {
+        for (let j = 3; j + 1; j--) {
+          const b = (h[i] >> (j * 8)) & 255;
+          result += (b < 16 ? '0' : '') + b.toString(16);
+        }
+      }
+      return result;
+    }
+
+    async function sha256Hex(input) {
+      try {
+        if (window.crypto && window.crypto.subtle) {
+          const data = new TextEncoder().encode(input);
+          const buf = await window.crypto.subtle.digest('SHA-256', data);
+          return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+      } catch (err) {
+        // Fallback below if running in restricted non-secure iframe
+      }
+      return sha256Fallback(input);
+    }
+
+    function randomToken(bytes = 24) {
+      const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_';
+      let out = '';
+      if (window.crypto && window.crypto.getRandomValues) {
+        const arr = new Uint8Array(bytes);
+        window.crypto.getRandomValues(arr);
+        for (let i = 0; i < arr.length; i++) out += chars[arr[i] % chars.length];
+      } else {
+        for (let i = 0; i < bytes; i++) out += chars[Math.floor(Math.random() * chars.length)];
+      }
+      return out;
+    }
+
+    // Simulated Argon2id PHC string (stores salt + salted digest, never plaintext!)
+    function argon2idHashSync(password, customSalt) {
+      const salt = customSalt || randomToken(16).replace(/[^a-zA-Z0-9]/g, 'x').slice(0, 16);
+      const digestHex = sha256Fallback(`argon2id:v19:m19456:t2:p1:${salt}:${password}`).slice(0, 43);
+      return `$argon2id$v=19$m=19456,t=2,p=1$${salt}$${digestHex}`;
+    }
+
+    function argon2idVerifySync(password, storedPhc) {
+      if (!storedPhc || !storedPhc.startsWith('$argon2id$')) return false;
+      const parts = storedPhc.split('$');
+      if (parts.length < 6) return false;
+      const salt = parts[4];
+      return argon2idHashSync(password, salt) === storedPhc;
+    }
+
+    function uuid(prefix = 'id') {
+      return `${prefix}_${Math.random().toString(16).slice(2, 10)}`;
+    }
+
+    function fmtIsoShort(dateObj) {
+      const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+      return d.toISOString().replace('T', ' ').slice(0, 19);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    /* =========================================================================
+       2. REACTIVE IN-MEMORY SIMULATED SQLITE DATABASE (`data/voicerag_auth.db`)
+       ========================================================================= */
+    const BOOT_TIME = fmtIsoShort(new Date(Date.now() - 1000 * 60 * 35));
+
+    const db = {
+      users: [
+        {
+          id: 'usr_admin_001',
+          email: 'admin@local.dev',
+          full_name: 'Alex Rivera',
+          password_hash: argon2idHashSync('ChangeMe123!', 'Q9xK4mN2pL7vR1sW'),
+          role: 'admin',
+          is_active: true,
+          token_version: 1,
+          created_at: BOOT_TIME,
+          last_login_at: fmtIsoShort(new Date(Date.now() - 1000 * 60 * 12))
+        },
+        {
+          id: 'usr_sarah_002',
+          email: 'sarah@company.com',
+          full_name: 'Sarah Chen',
+          password_hash: argon2idHashSync('UserPass123!', 'M3tZ8bY5kC9fJ2dH'),
+          role: 'user',
+          is_active: true,
+          token_version: 1,
+          created_at: fmtIsoShort(new Date(Date.now() - 1000 * 60 * 22)),
+          last_login_at: fmtIsoShort(new Date(Date.now() - 1000 * 60 * 5))
+        }
+      ],
+      user_invitations: [],
+      documents: [
+        {
+          id: 'doc_001',
+          filename: 'Company_Handbook_2026.pdf',
+          visibility: 'public',
+          chunks: 14,
+          keywords: ['remote', 'work', 'pto', 'leave', 'vacation', 'hours', 'office', 'handbook', 'policy'],
+          content: 'Remote Work & PTO Policy (Company_Handbook_2026.pdf): Employees work hybrid with core office hours Tuesday–Thursday (9:30 AM – 4:00 PM) and full remote flexibility Mondays and Fridays. Full-time staff receive 24 days of paid PTO annually.'
+        },
+        {
+          id: 'doc_002',
+          filename: 'IT_Security_Guide.pdf',
+          visibility: 'public',
+          chunks: 9,
+          keywords: ['vpn', 'password', 'security', 'mfa', 'laptop', 'it', 'wifi'],
+          content: 'IT Security Guide (IT_Security_Guide.pdf): All remote connections must route through the WireGuard corporate VPN with hardware FIDO2 MFA enabled. Minimum password length is 14 characters with Argon2id server storage.'
+        },
+        {
+          id: 'doc_003',
+          filename: 'Exec_Comp_2026.pdf',
+          visibility: 'admin_only',
+          chunks: 6,
+          keywords: ['executive', 'bonus', 'tiers', 'compensation', 'board', 'salary', 'exec', 'pay'],
+          content: 'FY2026 Executive Compensation (Exec_Comp_2026.pdf): Tier 1 (C-Suite) targets a 45% annual bonus tied to EBITDA; Tier 2 (SVP/VP) targets a 25% bonus with a 1.5x accelerator above 115% ARR attainment. Board retainers are $140k/year.'
+        },
+        {
+          id: 'doc_004',
+          filename: 'M&A_Roadmap_Confidential.pdf',
+          visibility: 'admin_only',
+          chunks: 11,
+          keywords: ['m&a', 'acquisition', 'roadmap', 'confidential', 'merger', 'target', 'buyout'],
+          content: 'M&A Roadmap Confidential (M&A_Roadmap_Confidential.pdf): Project Horizon evaluates two regional speech-synthesis startups for Q2 2027 acquisition ($38M–$45M target valuation) to cut live TTS latency by 45%.'
+        }
+      ],
+      conversations: [
+        {
+          id: 'conv_sarah_1',
+          user_id: 'usr_sarah_002',
+          title: 'VPN & Laptop Setup',
+          updated_at: '14m ago',
+          messages: [
+            { role: 'user', text: 'How do I connect securely when working remotely?' },
+            {
+              role: 'assistant',
+              text: 'IT Security Guide (IT_Security_Guide.pdf): All remote connections must route through the WireGuard corporate VPN with hardware FIDO2 MFA enabled. Minimum password length is 14 characters with Argon2id server storage.',
+              citation: 'IT_Security_Guide.pdf',
+              abstain: false
+            }
+          ]
+        },
+        {
+          id: 'conv_admin_1',
+          user_id: 'usr_admin_001',
+          title: 'Admin RAG Verification',
+          updated_at: '6m ago',
+          messages: [
+            {
+              role: 'assistant',
+              text: 'Admin Voice & Text Console ready. Retrieval scope includes both public and admin_only documents with live latency telemetry.',
+              citation: 'System',
+              abstain: false,
+              debug: { chunks: 0, scope: "['public', 'admin_only']", ragMs: 12, ttftMs: 138, ttsMs: 92 }
+            }
+          ]
+        }
+      ],
+      auth_audit_logs: [
+        {
+          id: 'log_001',
+          timestamp: BOOT_TIME,
+          actor: 'system@bootstrap',
+          action: 'ADMIN_BOOTSTRAPPED',
+          target: 'admin@local.dev',
+          details: 'Initial admin created from .env BOOTSTRAP_ADMIN_EMAIL (0 existing admins)'
+        },
+        {
+          id: 'log_002',
+          timestamp: fmtIsoShort(new Date(Date.now() - 1000 * 60 * 22)),
+          actor: 'admin@local.dev',
+          action: 'INVITE_REDEEMED',
+          target: 'sarah@company.com',
+          details: 'Pre-seeded normal user account onboarded (role: user)'
+        }
+      ],
+      ai_settings: {
+        assistant_name: 'VoiceRAG',
+        llm_model: 'gemini-3.8-flash',
+        tts_voice: 'Zephyr (Neural Low-Latency)',
+        strict_abstention: true,
+        persona_instructions: 'You are VoiceRAG, a grounded enterprise voice assistant. Answer strictly from authorized retrieved chunks. If 0 chunks match, abstain deterministically without guessing.',
+        api_key_masked: 'sk-••••••••••••7c4e',
+        api_key_updated_at: BOOT_TIME
+      }
+    };
+
+    /* =========================================================================
+       3. UI & SESSION STATE (PROTOTYPE HELPER CREDENTIALS KEPT OUT OF DB!)
+       ========================================================================= */
+    const state = {
+      currentView: 'login',       // 'login' | 'accept-invite' | 'workspace' | 'db'
+      adminTab: 'users',          // 'chat' | 'users' | 'kb' | 'settings' | 'audit'
+      dbTab: 'users',             // 'users' | 'user_invitations' | 'auth_audit_logs'
+      auditFilter: 'ALL',
+      auditSearch: '',
+
+      // Simulated HttpOnly cookie session
+      sessionCookie: null,        // { user_id, role, token_version, issued_at }
+      authMePayload: null,
+
+      // Per-user active chat tracking
+      activeConvByUser: {
+        usr_sarah_002: 'conv_sarah_1',
+        usr_admin_001: 'conv_admin_1'
+      },
+
+      // Voice Orb cycle ('idle' | 'listening' | 'speaking')
+      voiceState: 'idle',
+
+      // Ephemeral raw invite cache (NEVER saved inside db.user_invitations!)
+      latestGeneratedInvite: null, // { id, email, assigned_role, raw_token, url }
+      acceptInviteInputUrl: '',
+      acceptInviteCheck: null,     // { status: 'empty'|'valid'|'invalid'|'used'|'revoked'|'expired', invite, tokenHash, reason }
+
+      // Prototype-only quick-fill helper (separate from db.users)
+      prototypeQuickCredentials: [
+        { label: 'Admin (Alex Rivera)', email: 'admin@local.dev', password: 'ChangeMe123!', role: 'admin' },
+        { label: 'Normal User (Sarah Chen)', email: 'sarah@company.com', password: 'UserPass123!', role: 'user' }
+      ],
+
+      // Backend Trace Drawer
+      traceOpen: false,
+      traces: []
+    };
+
+    /* =========================================================================
+       4. LOGGING, TRACING, TOASTS & CLIPBOARD UTILITIES
+       ========================================================================= */
+    function pushAudit(actor, action, target, details) {
+      db.auth_audit_logs.unshift({
+        id: uuid('log'),
+        timestamp: fmtIsoShort(new Date()),
+        actor,
+        action,
+        target,
+        details
+      });
+    }
+
+    function pushTrace({ method, path, cookie, roleCheck, vectorFilter, status, note }) {
+      state.traces.unshift({
+        id: uuid('tr'),
+        time: new Date().toTimeString().split(' ')[0],
+        method,
+        path,
+        cookie,
+        roleCheck,
+        vectorFilter: vectorFilter || '—',
+        status,
+        note: note || ''
+      });
+      renderTraceDrawer();
+    }
+
+    function clearTrace() {
+      state.traces = [];
+      renderTraceDrawer();
+    }
+
+    function toggleTraceDrawer(force) {
+      state.traceOpen = typeof force === 'boolean' ? force : !state.traceOpen;
+      document.getElementById('trace-drawer').classList.toggle('open', state.traceOpen);
+      renderTraceDrawer();
+    }
+
+    function showToast(title, message, type = 'info') {
+      const stack = document.getElementById('toast-stack');
+      const el = document.createElement('div');
+      el.className = `toast ${type}`;
+      el.innerHTML = `
+        <div style="font-size:12.5px; font-weight:700; color:#fff;">${escapeHtml(title)}</div>
+        <div style="font-size:11.5px; color:var(--text-secondary); margin-top:3px;">${escapeHtml(message)}</div>
+      `;
+      stack.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateX(18px)';
+        el.style.transition = 'all 0.22s ease';
+        setTimeout(() => el.remove(), 240);
+      }, 3600);
+    }
+
+    function copyTextToClipboard(text, label = 'Copied') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(label, text, 'success');
+      } catch (err) {
+        showToast('Copy Ready', 'Highlight and copy the link manually.', 'warn');
+      }
+    }
+
+    /* =========================================================================
+       5. SIMULATED AUTH MIDDLEWARE (`get_current_user` & `require_admin`)
+       ========================================================================= */
+    function getCurrentUser() {
+      if (!state.sessionCookie) return null;
+      const u = db.users.find(x => x.id === state.sessionCookie.user_id);
+      if (!u || !u.is_active || u.token_version !== state.sessionCookie.token_version) {
+        return null;
+      }
+      return u;
+    }
+
+    function buildAuthMePayload(user) {
+      if (!user) return { authenticated: false, user: null, capabilities: [] };
+      return {
+        authenticated: true,
+        cookie_policy: 'HttpOnly; SameSite=Lax; Secure=false (localhost)',
+        user: {
+          id: user.id,
+          email: user.email,
+          full_name: user.full_name,
+          role: user.role,
+          token_version: user.token_version
+        },
+        capabilities: user.role === 'admin'
+          ? ['chat:use', 'kb:read_all', 'kb:write', 'users:invite', 'users:manage', 'settings:edit', 'audit:read']
+          : ['chat:use', 'kb:read_public', 'conversations:own']
+      };
+    }
+
+    function establishSession(user) {
+      state.sessionCookie = {
+        user_id: user.id,
+        role: user.role,
+        token_version: user.token_version,
+        issued_at: fmtIsoShort(new Date())
+      };
+      user.last_login_at = fmtIsoShort(new Date());
+      state.authMePayload = buildAuthMePayload(user);
+      ensureUserHasConversation(user.id);
+    }
+
+    function ensureUserHasConversation(userId) {
+      const existing = db.conversations.filter(c => c.user_id === userId);
+      if (existing.length === 0) {
+        const c = {
+          id: uuid('conv'),
+          user_id: userId,
+          title: 'New Conversation',
+          updated_at: 'Just now',
+          messages: []
+        };
+        db.conversations.unshift(c);
+        state.activeConvByUser[userId] = c.id;
+      } else if (!state.activeConvByUser[userId] || !existing.some(c => c.id === state.activeConvByUser[userId])) {
+        state.activeConvByUser[userId] = existing[0].id;
+      }
+    }
+
+    /* =========================================================================
+       6. AUTH ACTIONS: LOGIN, LOGOUT, INVITE CREATION, VERIFICATION & REDEMPTION
+       ========================================================================= */
+    function handleLoginSubmit(e) {
+      e.preventDefault();
+      const email = document.getElementById('login-email').value.trim().toLowerCase();
+      const password = document.getElementById('login-password').value;
+
+      const user = db.users.find(u => u.email.toLowerCase() === email);
+      if (!user || !argon2idVerifySync(password, user.password_hash)) {
+        pushAudit(email || 'anonymous', 'LOGIN_FAILED', email || 'unknown', 'Invalid email or Argon2id password mismatch');
+        pushTrace({
+          method: 'POST',
+          path: '/api/auth/login',
+          cookie: 'None',
+          roleCheck: 'public (Argon2id verify)',
+          status: 401,
+          note: 'Invalid credentials'
+        });
+        showToast('Authentication Failed (401)', 'Invalid email or password.', 'error');
+        render();
+        return;
+      }
+
+      if (!user.is_active) {
+        pushAudit(user.email, 'LOGIN_FAILED', user.email, `Account deactivated (token_version: ${user.token_version})`);
+        pushTrace({
+          method: 'POST',
+          path: '/api/auth/login',
+          cookie: 'Rejected',
+          roleCheck: 'is_active === false',
+          status: 403,
+          note: 'User account has been deactivated by admin'
+        });
+        showToast('Account Deactivated (403)', 'This user has been deactivated. Reactivate in Admin > Users & Invites.', 'error');
+        render();
+        return;
+      }
+
+      establishSession(user);
+      pushAudit(user.email, 'LOGIN_SUCCESS', user.id, `Issued HttpOnly JWT cookie (role=${user.role}, v${user.token_version})`);
+      pushTrace({
+        method: 'POST',
+        path: '/api/auth/login',
+        cookie: `Set HttpOnly JWT (v${user.token_version})`,
+        roleCheck: `verified Argon2id -> role=${user.role}`,
+        status: 200,
+        note: `Authenticated ${user.email}`
+      });
+      pushTrace({
+        method: 'GET',
+        path: '/api/auth/me',
+        cookie: `Valid (${user.email})`,
+        roleCheck: 'get_current_user -> OK',
+        status: 200,
+        note: `Returned ${state.authMePayload.capabilities.length} capabilities`
+      });
+
+      showToast(`Signed in as ${user.full_name}`, `Loaded ${user.role === 'admin' ? 'Admin Console' : 'Normal User Workspace'} via /api/auth/me`, 'success');
+      state.currentView = 'workspace';
+      render();
+    }
+
+    function quickFillLogin(email, password) {
+      const eInput = document.getElementById('login-email');
+      const pInput = document.getElementById('login-password');
+      if (eInput && pInput) {
+        eInput.value = email;
+        pInput.value = password;
+        showToast('Credentials Filled', `Ready to sign in as ${email}`, 'info');
+      }
+    }
+
+    function handleLogout() {
+      const current = getCurrentUser();
+      if (current) {
+        pushAudit(current.email, 'LOGOUT', current.id, 'Cleared HttpOnly session cookie');
+        pushTrace({
+          method: 'POST',
+          path: '/api/auth/logout',
+          cookie: 'Cleared',
+          roleCheck: 'get_current_user -> OK',
+          status: 200,
+          note: `Signed out ${current.email}`
+        });
+      }
+      state.sessionCookie = null;
+      state.authMePayload = buildAuthMePayload(null);
+      state.currentView = 'login';
+      showToast('Signed Out', 'HttpOnly session cookie cleared.', 'info');
+      render();
+    }
+
+    async function handleGenerateInvite(e) {
+      e.preventDefault();
+      const admin = getCurrentUser();
+      if (!admin || admin.role !== 'admin') return;
+
+      const email = document.getElementById('invite-email').value.trim().toLowerCase();
+      const role = document.getElementById('invite-role').value;
+      if (!email || !email.includes('@')) {
+        showToast('Invalid Email', 'Enter a valid email address.', 'warn');
+        return;
+      }
+      if (db.users.some(u => u.email.toLowerCase() === email)) {
+        showToast('User Already Exists', `${email} is already registered in users table.`, 'warn');
+        return;
+      }
+
+      const rawToken = randomToken(32);
+      const tokenHash = await sha256Hex(rawToken);
+      const hours = role === 'admin' ? 8 : 48;
+      const expiresAt = fmtIsoShort(new Date(Date.now() + hours * 3600 * 1000));
+
+      const inviteRow = {
+        id: uuid('inv'),
+        email,
+        assigned_role: role,
+        token_hash: tokenHash,
+        invited_by: admin.email,
+        expires_at: expiresAt,
+        used_at: null,
+        revoked_at: null
+      };
+
+      // NOTE: Only token_hash is persisted in db.user_invitations!
+      db.user_invitations.unshift(inviteRow);
+
+      const url = `http://localhost:8000/accept-invite?token=${rawToken}`;
+      state.latestGeneratedInvite = {
+        id: inviteRow.id,
+        email,
+        assigned_role: role,
+        raw_token: rawToken,
+        url
+      };
+
+      pushAudit(admin.email, 'USER_INVITED', email, `Created ${role} invite (${hours}h expiry, sha256=${tokenHash.slice(0, 12)}…)`);
+      pushTrace({
+        method: 'POST',
+        path: '/api/admin/invitations',
+        cookie: `Valid (${admin.email})`,
+        roleCheck: 'require_admin -> PASS',
+        status: 201,
+        note: `Stored SHA-256 hash only; returned 1-time localhost link`
+      });
+
+      showToast('Invite Link Generated', `Copy the link or click "Open Accept-Invite Screen" to test onboarding.`, 'success');
+      render();
+    }
+
+    function handleRevokeInvite(inviteId) {
+      const admin = getCurrentUser();
+      if (!admin || admin.role !== 'admin') return;
+      const inv = db.user_invitations.find(i => i.id === inviteId);
+      if (!inv || inv.used_at || inv.revoked_at) return;
+
+      inv.revoked_at = fmtIsoShort(new Date());
+      pushAudit(admin.email, 'INVITE_REVOKED', inv.email, `Revoked invitation ${inv.id}`);
+      pushTrace({
+        method: 'DELETE',
+        path: `/api/admin/invitations/${inv.id}`,
+        cookie: `Valid (${admin.email})`,
+        roleCheck: 'require_admin -> PASS',
+        status: 200,
+        note: `Invitation revoked for ${inv.email}`
+      });
+      showToast('Invite Revoked', `Link for ${inv.email} is now permanently invalid.`, 'warn');
+      render();
+    }
+
+    function openAcceptInviteWithLatest() {
+      if (!state.latestGeneratedInvite) {
+        showToast('No Invite Ready', 'Generate an invite link from Admin > Users & Invites first.', 'warn');
+        return;
+      }
+      state.acceptInviteInputUrl = state.latestGeneratedInvite.url;
+      state.currentView = 'accept-invite';
+      verifyInviteUrl(state.acceptInviteInputUrl);
+    }
+
+    async function verifyInviteUrl(rawInput) {
+      const trimmed = (rawInput || '').trim();
+      state.acceptInviteInputUrl = trimmed;
+
+      if (!trimmed) {
+        state.acceptInviteCheck = { status: 'empty' };
+        render();
+        return;
+      }
+
+      // Extract ?token=... or accept raw token directly
+      let token = trimmed;
+      const match = trimmed.match(/[?&]token=([^&#]+)/);
+      if (match) token = decodeURIComponent(match[1]);
+
+      const computedHash = await sha256Hex(token);
+      const inv = db.user_invitations.find(i => i.token_hash === computedHash);
+
+      if (!inv) {
+        state.acceptInviteCheck = {
+          status: 'invalid',
+          tokenHash: computedHash,
+          reason: 'No matching SHA-256 token_hash found in user_invitations.'
+        };
+        pushTrace({
+          method: 'GET',
+          path: '/api/auth/invite-status',
+          cookie: 'None',
+          roleCheck: 'public (SHA-256 lookup)',
+          status: 404,
+          note: 'Invalid invite token'
+        });
+      } else if (inv.revoked_at) {
+        state.acceptInviteCheck = {
+          status: 'revoked',
+          invite: inv,
+          tokenHash: computedHash,
+          reason: `This invitation was revoked by an admin at ${inv.revoked_at}.`
+        };
+        pushTrace({
+          method: 'GET',
+          path: '/api/auth/invite-status',
+          cookie: 'None',
+          roleCheck: 'public (SHA-256 lookup)',
+          status: 410,
+          note: 'Invite revoked'
+        });
+      } else if (inv.used_at) {
+        state.acceptInviteCheck = {
+          status: 'used',
+          invite: inv,
+          tokenHash: computedHash,
+          reason: `This single-use invite was already redeemed at ${inv.used_at}.`
+        };
+        pushTrace({
+          method: 'GET',
+          path: '/api/auth/invite-status',
+          cookie: 'None',
+          roleCheck: 'public (SHA-256 lookup)',
+          status: 410,
+          note: 'Invite already redeemed'
+        });
+      } else if (new Date(inv.expires_at.replace(' ', 'T') + 'Z') < new Date()) {
+        state.acceptInviteCheck = {
+          status: 'expired',
+          invite: inv,
+          tokenHash: computedHash,
+          reason: `This invitation expired at ${inv.expires_at}.`
+        };
+      } else {
+        state.acceptInviteCheck = {
+          status: 'valid',
+          invite: inv,
+          tokenHash: computedHash,
+          reason: 'Token SHA-256 verified, active, and single-use.'
+        };
+        pushTrace({
+          method: 'GET',
+          path: '/api/auth/invite-status',
+          cookie: 'None',
+          roleCheck: 'public (SHA-256 lookup)',
+          status: 200,
+          note: `Valid ${inv.assigned_role} invite for ${inv.email}`
+        });
+      }
+      render();
+    }
+
+    function evaluatePasswordStrength(pw) {
+      let score = 0;
+      if (pw.length >= 8) score += 25;
+      if (pw.length >= 12) score += 20;
+      if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 20;
+      if (/\d/.test(pw)) score += 15;
+      if (/[^A-Za-z0-9]/.test(pw)) score += 20;
+      let label = 'Too short', color = '#fb7185';
+      if (score >= 80) { label = 'Strong'; color = '#34d399'; }
+      else if (score >= 55) { label = 'Good'; color = '#22d3ee'; }
+      else if (score >= 30) { label = 'Fair'; color = '#fbbf24'; }
+      return { score: Math.min(100, score), label, color };
+    }
+
+    function updateStrengthMeter() {
+      const pw = document.getElementById('accept-password')?.value || '';
+      const { score, label, color } = evaluatePasswordStrength(pw);
+      const fill = document.getElementById('strength-fill');
+      const txt = document.getElementById('strength-text');
+      if (fill) { fill.style.width = score + '%'; fill.style.backgroundColor = color; }
+      if (txt) { txt.textContent = pw ? `Strength: ${label}` : 'Minimum 8 characters recommended'; txt.style.color = pw ? color : 'var(--text-muted)'; }
+    }
+
+    function handleRedeemInvite(e) {
+      e.preventDefault();
+      if (!state.acceptInviteCheck || state.acceptInviteCheck.status !== 'valid') return;
+      const inv = state.acceptInviteCheck.invite;
+
+      const fullName = document.getElementById('accept-fullname').value.trim();
+      const password = document.getElementById('accept-password').value;
+      const confirmPw = document.getElementById('accept-confirm').value;
+
+      if (!fullName) {
+        showToast('Name Required', 'Please enter your full name.', 'warn');
+        return;
+      }
+      if (password.length < 8) {
+        showToast('Weak Password', 'Use at least 8 characters.', 'warn');
+        return;
+      }
+      if (password !== confirmPw) {
+        showToast('Passwords Do Not Match', 'Confirm password must match.', 'error');
+        return;
+      }
+
+      const nowStr = fmtIsoShort(new Date());
+      const newUser = {
+        id: uuid('usr'),
+        email: inv.email,
+        full_name: fullName,
+        password_hash: argon2idHashSync(password),
+        role: inv.assigned_role,
+        is_active: true,
+        token_version: 1,
+        created_at: nowStr,
+        last_login_at: nowStr
+      };
+
+      db.users.push(newUser);
+      inv.used_at = nowStr;
+
+      // Add to Prototype Quick-Fill helper (NOT inside SQLite!)
+      state.prototypeQuickCredentials.push({
+        label: `${fullName} (Invited ${inv.assigned_role})`,
+        email: newUser.email,
+        password,
+        role: newUser.role
+      });
+
+      pushAudit(newUser.email, 'INVITE_REDEEMED', newUser.id, `Account created with Argon2id hash (role=${newUser.role}); invite marked used`);
+      establishSession(newUser);
+
+      pushTrace({
+        method: 'POST',
+        path: '/api/auth/accept-invite',
+        cookie: `Set HttpOnly JWT (v1)`,
+        roleCheck: `redeemed -> role=${newUser.role}`,
+        status: 201,
+        note: `Created user ${newUser.email}, stamped used_at, signed in`
+      });
+
+      state.acceptInviteCheck = {
+        status: 'used',
+        invite: inv,
+        tokenHash: inv.token_hash,
+        reason: `Redeemed at ${nowStr}.`
+      };
+
+      showToast(`Welcome, ${fullName}!`, `Account created & signed in as ${newUser.role.toUpperCase()}.`, 'success');
+      state.currentView = 'workspace';
+      render();
+    }
+
+    /* =========================================================================
+       7. RAG QUERY ENGINE (PRE-RETRIEVAL VISIBILITY FILTER + ABSTENTION GATE)
+       ========================================================================= */
+    function runVoiceOrbDemo(isAdmin) {
+      if (state.voiceState !== 'idle') return;
+      state.voiceState = 'listening';
+      render();
+      setTimeout(() => {
+        state.voiceState = 'speaking';
+        render();
+        setTimeout(() => {
+          state.voiceState = 'idle';
+          render();
+        }, 1400);
+      }, 950);
+    }
+
+    function sendRagQuery(rawQuery) {
+      const query = (rawQuery || '').trim();
+      if (!query) return;
+
+      const user = getCurrentUser();
+      if (!user) {
+        showToast('Session Required', 'Please sign in first.', 'error');
+        state.currentView = 'login';
+        render();
+        return;
+      }
+
+      ensureUserHasConversation(user.id);
+      const convId = state.activeConvByUser[user.id];
+      const conv = db.conversations.find(c => c.id === convId && c.user_id === user.id);
+      if (!conv) return;
+
+      conv.messages.push({ role: 'user', text: query });
+      if (conv.messages.length === 1) {
+        conv.title = query.slice(0, 26) + (query.length > 26 ? '…' : '');
+      }
+      conv.updated_at = 'Just now';
+
+      const qLower = query.toLowerCase();
+      const filterScope = user.role === 'admin' ? "['public', 'admin_only']" : "['public']";
+      const ragMs = Math.floor(22 + Math.random() * 24);
+      const ttftMs = Math.floor(145 + Math.random() * 55);
+      const ttsMs = Math.floor(85 + Math.random() * 35);
+
+      // 1. Conversational intent check
+      if (/^(hi|hello|hey|who are you|what is your name)/i.test(qLower) || qLower.includes('who are you')) {
+        const reply = `Hi ${user.full_name.split(' ')[0]}! I am ${db.ai_settings.assistant_name}, your grounded voice assistant powered by ${db.ai_settings.llm_model}. Ask me anything from your authorized knowledge base.`;
+        conv.messages.push({
+          role: 'assistant',
+          text: reply,
+          citation: 'Conversational Intent',
+          abstain: false,
+          debug: user.role === 'admin' ? { chunks: 0, scope: filterScope, ragMs: 4, ttftMs: 112, ttsMs } : null
+        });
+        pushTrace({
+          method: 'POST',
+          path: '/api/voice/query',
+          cookie: `Valid (${user.email})`,
+          roleCheck: `get_current_user (${user.role})`,
+          vectorFilter: 'Bypassed (CONVERSATIONAL)',
+          status: 200,
+          note: `Replied using assistant_name="${db.ai_settings.assistant_name}"`
+        });
+      } else {
+        // 2. Knowledge query -> Pre-Retrieval Role Filter BEFORE ranking
+        const matchedAll = db.documents.filter(d =>
+          d.keywords.some(k => qLower.includes(k)) || qLower.includes(d.filename.toLowerCase().replace('.pdf', ''))
+        );
+        const authorizedMatches = matchedAll.filter(d =>
+          user.role === 'admin' ? true : d.visibility === 'public'
+        );
+        const excludedMatches = matchedAll.filter(d =>
+          user.role !== 'admin' && d.visibility === 'admin_only'
+        );
+
+        if (authorizedMatches.length > 0) {
+          const doc = authorizedMatches[0];
+          conv.messages.push({
+            role: 'assistant',
+            text: doc.content,
+            citation: doc.filename,
+            abstain: false,
+            debug: user.role === 'admin' ? { chunks: Math.min(3, doc.chunks), scope: filterScope, ragMs, ttftMs, ttsMs } : null
+          });
+          pushTrace({
+            method: 'POST',
+            path: '/api/voice/query',
+            cookie: `Valid (${user.email})`,
+            roleCheck: `get_current_user (${user.role})`,
+            vectorFilter: `visibility IN ${filterScope}`,
+            status: 200,
+            note: `Matched ${doc.filename} (${doc.visibility}) -> Grounded LLM + TTS`
+          });
+        } else {
+          // 3. Deterministic Abstention Gate
+          const reason = excludedMatches.length > 0
+            ? `Excluded admin_only doc(s): ${excludedMatches.map(d => d.filename).join(', ')}`
+            : '0 authorized chunks matched query';
+
+          conv.messages.push({
+            role: 'assistant',
+            text: "I don't have authorized information on that topic in the available knowledge base.",
+            citation: null,
+            abstain: true,
+            debug: user.role === 'admin' ? { chunks: 0, scope: filterScope, ragMs, ttftMs: 0, ttsMs: 74 } : null
+          });
+
+          pushAudit(user.email, 'RAG_ABSTENTION_GATE', query.slice(0, 42), reason);
+          pushTrace({
+            method: 'POST',
+            path: '/api/voice/query',
+            cookie: `Valid (${user.email})`,
+            roleCheck: `get_current_user (${user.role})`,
+            vectorFilter: `visibility IN ${filterScope} -> 0 chunks`,
+            status: 200,
+            note: `Abstention Gate triggered (LLM not called): ${reason}`
+          });
+        }
+      }
+
+      // Animate speaking orb briefly
+      state.voiceState = 'speaking';
+      render();
+      setTimeout(() => {
+        state.voiceState = 'idle';
+        render();
+      }, 1500);
+    }
+
+    function createNewConversation() {
+      const user = getCurrentUser();
+      if (!user) return;
+      const c = {
+        id: uuid('conv'),
+        user_id: user.id,
+        title: 'New Conversation',
+        updated_at: 'Just now',
+        messages: []
+      };
+      db.conversations.unshift(c);
+      state.activeConvByUser[user.id] = c.id;
+      render();
+    }
+
+    function deleteOwnConversation(convId) {
+      const user = getCurrentUser();
+      if (!user) return;
+      const idx = db.conversations.findIndex(c => c.id === convId && c.user_id === user.id);
+      if (idx === -1) return;
+      db.conversations.splice(idx, 1);
+      ensureUserHasConversation(user.id);
+      pushTrace({
+        method: 'DELETE',
+        path: `/api/conversations/${convId}`,
+        cookie: `Valid (${user.email})`,
+        roleCheck: `ownership: user_id === ${user.id}`,
+        status: 200,
+        note: 'Deleted own conversation'
+      });
+      render();
+    }
+
+    function testUnauthorized403() {
+      const user = getCurrentUser();
+      const actor = user ? user.email : 'anonymous';
+      pushAudit(actor, 'ACCESS_DENIED_403', 'GET /api/admin/settings', `Blocked by require_admin middleware (role=${user?.role || 'none'})`);
+      pushTrace({
+        method: 'GET',
+        path: '/api/admin/settings',
+        cookie: user ? `Valid (${user.email})` : 'None',
+        roleCheck: `require_admin -> DENIED (role=${user?.role || 'none'})`,
+        status: 403,
+        note: 'HTTP 403 Forbidden — Audit event recorded'
+      });
+      showToast('HTTP 403 Forbidden', 'Backend require_admin middleware blocked GET /api/admin/settings.', 'error');
+      if (!state.traceOpen) toggleTraceDrawer(true);
+    }
+
+    /* =========================================================================
+       8. ADMIN GOVERNANCE ACTIONS (USERS, KB, AI SETTINGS)
+       ========================================================================= */
+    function toggleUserRole(targetId) {
+      const admin = getCurrentUser();
+      if (!admin || admin.role !== 'admin') return;
+      if (targetId === admin.id) {
+        showToast('Self-Protection Active', 'You cannot demote your own active admin session.', 'warn');
+        return;
+      }
+      const target = db.users.find(u => u.id === targetId);
+      if (!target) return;
+
+      const oldRole = target.role;
+      target.role = target.role === 'admin' ? 'user' : 'admin';
+      target.token_version += 1;
+
+      pushAudit(admin.email, 'ROLE_CHANGED', target.email, `${oldRole} -> ${target.role} (token_version bumped to ${target.token_version})`);
+      pushTrace({
+        method: 'PATCH',
+        path: `/api/admin/users/${target.id}`,
+        cookie: `Valid (${admin.email})`,
+        roleCheck: 'require_admin -> PASS',
+        status: 200,
+        note: `Role updated to ${target.role}; old sessions invalidated (v${target.token_version})`
+      });
+      showToast('Role Updated', `${target.full_name} is now ${target.role.toUpperCase()} (v${target.token_version}).`, 'success');
+      render();
+    }
+
+    function toggleUserActive(targetId) {
+      const admin = getCurrentUser();
+      if (!admin || admin.role !== 'admin') return;
+      if (targetId === admin.id) {
+        showToast('Self-Protection Active', 'You cannot deactivate your own admin account.', 'warn');
+        return;
+      }
+      const target = db.users.find(u => u.id === targetId);
+      if (!target) return;
+
+      target.is_active = !target.is_active;
+      target.token_version += 1;
+
+      const action = target.is_active ? 'USER_REACTIVATED' : 'USER_DEACTIVATED';
+      pushAudit(admin.email, action, target.email, `is_active=${target.is_active}, token_version bumped to ${target.token_version}`);
+      pushTrace({
+        method: 'PATCH',
+        path: `/api/admin/users/${target.id}`,
+        cookie: `Valid (${admin.email})`,
+        roleCheck: 'require_admin -> PASS',
+        status: 200,
+        note: `${action}; active cookies revoked via token_version=${target.token_version}`
+      });
+      showToast(target.is_active ? 'User Reactivated' : 'User Deactivated', `${target.email} -> ${target.is_active ? 'Active' : 'Blocked'} (v${target.token_version}).`, target.is_active ? 'success' : 'warn');
+      render();
+    }
+
+    function toggleDocVisibility(docId) {
+      const admin = getCurrentUser();
+      if (!admin || admin.role !== 'admin') return;
+      const doc = db.documents.find(d => d.id === docId);
+      if (!doc) return;
+
+      doc.visibility = doc.visibility === 'public' ? 'admin_only' : 'public';
+      pushAudit(admin.email, 'KB_VISIBILITY_CHANGED', doc.filename, `Updated vector metadata visibility -> ${doc.visibility}`);
+      pushTrace({
+        method: 'PATCH',
+        path: `/api/admin/kb/${doc.id}/visibility`,
+        cookie: `Valid (${admin.email})`,
+        roleCheck: 'require_admin -> PASS',
+        vectorFilter: `Re-tagged ${doc.chunks} chunks -> ${doc.visibility}`,
+        status: 200,
+        note: `${doc.filename} is now ${doc.visibility}`
+      });
+      showToast('Visibility Updated Live', `${doc.filename} is now ${doc.visibility === 'public' ? 'PUBLIC (Normal Users can query it)' : 'ADMIN ONLY'}.`, 'success');
+      render();
+    }
+
+    function handleUploadDoc(e) {
+      e.preventDefault();
+      const admin = getCurrentUser();
+      if (!admin || admin.role !== 'admin') return;
+
+      const filenameRaw = document.getElementById('kb-filename').value.trim();
+      const visibility = document.getElementById('kb-visibility').value;
+      const keywordsRaw = document.getElementById('kb-keywords').value.trim();
+      const content = document.getElementById('kb-content').value.trim();
+
+      if (!filenameRaw || !content) {
+        showToast('Missing Fields', 'Provide a filename and grounded summary content.', 'warn');
+        return;
+      }
+
+      const filename = filenameRaw.toLowerCase().endsWith('.pdf') ? filenameRaw : `${filenameRaw}.pdf`;
+      const keywords = keywordsRaw
+        ? keywordsRaw.split(',').map(k => k.trim().toLowerCase()).filter(Boolean)
+        : [filename.replace('.pdf', '').toLowerCase()];
+
+      const doc = {
+        id: uuid('doc'),
+        filename,
+        visibility,
+        chunks: Math.floor(5 + Math.random() * 14),
+        keywords,
+        content
+      };
+      db.documents.unshift(doc);
+
+      pushAudit(admin.email, 'KB_DOCUMENT_UPLOADED', filename, `Indexed ${doc.chunks} chunks (visibility=${visibility})`);
+      pushTrace({
+        method: 'POST',
+        path: '/api/admin/kb/upload',
+        cookie: `Valid (${admin.email})`,
+        roleCheck: 'require_admin -> PASS',
+        vectorFilter: `Indexed ${doc.chunks} chunks (${visibility})`,
+        status: 201,
+        note: `Uploaded ${filename}`
+      });
+      showToast('PDF Indexed', `${filename} indexed as ${visibility}.`, 'success');
+      render();
+    }
+
+    function deleteDocument(docId) {
+      const admin = getCurrentUser();
+      if (!admin || admin.role !== 'admin') return;
+      const idx = db.documents.findIndex(d => d.id === docId);
+      if (idx === -1) return;
+      const [removed] = db.documents.splice(idx, 1);
+
+      pushAudit(admin.email, 'KB_DOCUMENT_DELETED', removed.filename, `Deleted ${removed.chunks} chunks from vector store`);
+      pushTrace({
+        method: 'DELETE',
+        path: `/api/admin/kb/${removed.id}`,
+        cookie: `Valid (${admin.email})`,
+        roleCheck: 'require_admin -> PASS',
+        vectorFilter: `Purged ${removed.chunks} chunks`,
+        status: 200,
+        note: `Deleted ${removed.filename}`
+      });
+      showToast('Document Deleted', `${removed.filename} removed from Knowledge Base.`, 'warn');
+      render();
+    }
+
+    function handleSaveSettings(e) {
+      e.preventDefault();
+      const admin = getCurrentUser();
+      if (!admin || admin.role !== 'admin') return;
+
+      db.ai_settings.assistant_name = document.getElementById('set-name').value.trim() || 'VoiceRAG';
+      db.ai_settings.llm_model = document.getElementById('set-model').value;
+      db.ai_settings.tts_voice = document.getElementById('set-voice').value;
+      db.ai_settings.persona_instructions = document.getElementById('set-persona').value.trim();
+      db.ai_settings.strict_abstention = document.getElementById('set-abstention').checked;
+
+      const newKey = document.getElementById('set-apikey').value.trim();
+      let keyNote = 'API key unchanged';
+      if (newKey) {
+        const tail = newKey.slice(-4);
+        db.ai_settings.api_key_masked = `sk-••••••••••••${tail}`;
+        db.ai_settings.api_key_updated_at = fmtIsoShort(new Date());
+        keyNote = `Write-only API key updated (…${tail})`;
+      }
+
+      pushAudit(admin.email, 'SETTINGS_UPDATED', db.ai_settings.assistant_name, `Model=${db.ai_settings.llm_model}, Voice=${db.ai_settings.tts_voice}; ${keyNote}`);
+      pushTrace({
+        method: 'PUT',
+        path: '/api/admin/settings',
+        cookie: `Valid (${admin.email})`,
+        roleCheck: 'require_admin -> PASS',
+        status: 200,
+        note: `Saved settings (${keyNote}; plaintext never returned)`
+      });
+      showToast('Settings Saved', `Updated assistant "${db.ai_settings.assistant_name}" across all sessions.`, 'success');
+      render();
+    }
+
+    /* =========================================================================
+       9. NAVIGATION & RENDERERS
+       ========================================================================= */
+    function navigateTo(view) {
+      state.currentView = view;
+      if (view === 'accept-invite' && !state.acceptInviteInputUrl && state.latestGeneratedInvite) {
+        state.acceptInviteInputUrl = state.latestGeneratedInvite.url;
+        verifyInviteUrl(state.acceptInviteInputUrl);
+        return;
+      }
+      render();
+    }
+
+    function renderTopBar() {
+      document.getElementById('brand-name-text').textContent = db.ai_settings.assistant_name;
+
+      // Active nav state
+      ['login', 'accept-invite', 'workspace', 'db'].forEach(id => {
+        const btn = document.getElementById(`nav-${id}`);
+        if (btn) btn.classList.toggle('active', state.currentView === id);
+      });
+
+      // Pending invites badge
+      const pendingCount = db.user_invitations.filter(i => !i.used_at && !i.revoked_at).length;
+      const invBadge = document.getElementById('nav-invite-badge');
+      if (pendingCount > 0) {
+        invBadge.style.display = 'inline-flex';
+        invBadge.textContent = pendingCount;
+      } else {
+        invBadge.style.display = 'none';
+      }
+
+      // Authenticated user pill
+      const pill = document.getElementById('top-identity-pill');
+      const user = getCurrentUser();
+      if (!user) {
+        pill.innerHTML = `<span class="dot dot-slate"></span><span class="muted">Not Signed In</span>`;
+      } else {
+        const isAdmin = user.role === 'admin';
+        pill.innerHTML = `
+          <span class="dot ${isAdmin ? 'dot-violet' : 'dot-cyan'}"></span>
+          <span style="font-weight:600; color:#fff;">${escapeHtml(user.full_name)}</span>
+          <span class="badge ${isAdmin ? 'badge-violet' : 'badge-cyan'}">${isAdmin ? 'ADMIN' : 'USER'}</span>
+          <span class="mono dim" style="font-size:11px;">v${user.token_version}</span>
+          <button class="btn btn-xs btn-ghost" onclick="handleLogout()" title="Sign Out" style="padding:2px 6px; margin-left:2px;">Logout</button>
+        `;
+      }
+    }
+
+    function renderTraceDrawer() {
+      document.getElementById('trace-count-badge').textContent = state.traces.length;
+      const body = document.getElementById('trace-body');
+      if (state.traces.length === 0) {
+        body.innerHTML = `<div class="mono dim" style="padding:14px 0; font-size:11.5px;">No requests captured yet. Sign in, send a voice/text query, generate an invite, or click "Test 403" to inspect live middleware traces.</div>`;
+        return;
+      }
+      body.innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Endpoint</th>
+                <th>Auth Cookie</th>
+                <th>Role / Policy Check</th>
+                <th>Pre-Retrieval Filter</th>
+                <th>Status</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody class="mono">
+              ${state.traces.map(t => {
+                const statusCls = t.status >= 400 ? 'badge-rose' : (t.status === 201 ? 'badge-cyan' : 'badge-emerald');
+                return `
+                  <tr>
+                    <td class="dim">${escapeHtml(t.time)}</td>
+                    <td><strong style="color:#fff;">${escapeHtml(t.method)}</strong> <span style="color:var(--cyan);">${escapeHtml(t.path)}</span></td>
+                    <td>${escapeHtml(t.cookie)}</td>
+                    <td>${escapeHtml(t.roleCheck)}</td>
+                    <td style="color:#c4b5fd;">${escapeHtml(t.vectorFilter)}</td>
+                    <td><span class="badge ${statusCls}">${t.status}</span></td>
+                    <td style="font-family:var(--font-sans); color:var(--text-secondary);">${escapeHtml(t.note)}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    /* ---------------- VIEW 1: LOGIN SCREEN ---------------- */
+    function renderLoginView() {
+      const meJson = JSON.stringify(state.authMePayload || buildAuthMePayload(getCurrentUser()), null, 2);
+      return `
+        <div class="login-grid">
+          <section class="glass-panel p-6 flex-col gap-4">
+            <div>
+              <span class="badge badge-cyan">POST /api/auth/login • HttpOnly JWT</span>
+              <h1 style="margin:10px 0 4px; font-size:24px; letter-spacing:-0.02em;">Sign in to ${escapeHtml(db.ai_settings.assistant_name)}</h1>
+              <p class="muted" style="margin:0; font-size:13px;">Authenticate against <span class="mono" style="color:#fff;">voicerag_auth.db</span> using Argon2id password verification. Works for pre-seeded users and any newly invited accounts.</p>
+            </div>
+
+            <form onsubmit="handleLoginSubmit(event)" class="flex-col gap-3">
+              <div>
+                <label class="field-label" for="login-email">Email Address</label>
+                <input id="login-email" class="input" type="email" required placeholder="name@company.com" value="admin@local.dev" />
+              </div>
+              <div>
+                <label class="field-label" for="login-password">Password</label>
+                <input id="login-password" class="input" type="password" required placeholder="Enter password" value="ChangeMe123!" />
+              </div>
+              <button type="submit" class="btn btn-primary w-full" style="padding:11px;">Sign In</button>
+            </form>
+
+            <!-- Prototype-Only Quick-Fill Box -->
+            <div class="glass-card p-4" style="border-style:dashed; border-color:var(--amber-border);">
+              <div class="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                <span style="font-size:12px; font-weight:700; color:#fff;">Quick-Fill Demo Credentials</span>
+                <span class="proto-tag">PROTOTYPE ONLY — STRIP IN PROD</span>
+              </div>
+              <p class="dim" style="margin:0 0 10px; font-size:11.5px;">Click any user below to populate the login form (includes newly onboarded users):</p>
+              <div class="flex flex-wrap gap-2">
+                ${state.prototypeQuickCredentials.map(c => `
+                  <button type="button" class="btn btn-xs ${c.role === 'admin' ? 'btn-violet' : 'btn-cyan'}" onclick="quickFillLogin('${escapeHtml(c.email)}', '${escapeHtml(c.password)}')">
+                    ${escapeHtml(c.label)}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          </section>
+
+          <section class="glass-panel p-6 flex-col gap-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="mono" style="font-size:12px; font-weight:700; color:var(--cyan);">GET /api/auth/me</span>
+              <span class="badge badge-slate">LIVE BOOTSTRAP PAYLOAD</span>
+            </div>
+            <p class="muted" style="margin:0; font-size:12.5px;">
+              Your frontend calls <span class="mono" style="color:#fff;">/api/auth/me</span> on page load with <span class="mono">credentials: "include"</span>. The active UI workspace is driven strictly by this server response—never by client-side role flags.
+            </p>
+            <pre class="code-box">${escapeHtml(meJson)}</pre>
+            <div class="glass-card p-4" style="font-size:12px;">
+              <strong style="color:var(--emerald);">Security Check:</strong>
+              <span class="muted">Inspect the <strong style="color:#fff;">SQLite DB Inspector</strong> tab anytime to verify that zero plaintext passwords or raw invite tokens exist in the database.</span>
+            </div>
+          </section>
+        </div>
+      `;
+    }
+
+    /* ---------------- VIEW 2: ACCEPT INVITE SCREEN ---------------- */
+    function renderAcceptInviteView() {
+      const check = state.acceptInviteCheck;
+      let statusBanner = '';
+
+      if (!check || check.status === 'empty') {
+        statusBanner = `<div class="glass-card p-4 muted" style="font-size:12.5px;">Paste a localhost invite link above (or generate one in <strong>Admin &gt; Users &amp; Invites</strong>) and click <strong>Verify Link</strong>.</div>`;
+      } else if (check.status === 'valid') {
+        statusBanner = `
+          <div class="glass-card p-4" style="border-color:var(--emerald-border); background:rgba(6,78,59,0.22);">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <strong style="color:var(--emerald);">Valid Single-Use Invitation Verified</strong>
+              <span class="badge badge-emerald">SHA-256 MATCH</span>
+            </div>
+            <div class="mono muted mt-2" style="font-size:11px;">token_hash: ${escapeHtml(check.tokenHash.slice(0, 32))}… • Expires: ${escapeHtml(check.invite.expires_at)}</div>
+          </div>
+        `;
+      } else {
+        const titles = {
+          invalid: 'Invalid Invitation Token (404)',
+          revoked: 'Invitation Revoked (410)',
+          used: 'Invitation Already Redeemed (410)',
+          expired: 'Invitation Expired (410)'
+        };
+        statusBanner = `
+          <div class="glass-card p-4" style="border-color:var(--rose-border); background:rgba(136,19,55,0.26);">
+            <strong style="color:var(--rose);">${titles[check.status] || 'Verification Failed'}</strong>
+            <div class="mt-2" style="font-size:12.5px; color:#fecdd3;">${escapeHtml(check.reason)}</div>
+          </div>
+        `;
+      }
+
+      return `
+        <div style="max-width:780px; width:100%; margin:10px auto;" class="flex-col gap-4">
+          <!-- Simulated Browser / Invite URL Bar -->
+          <section class="glass-panel p-5 flex-col gap-3">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <span class="badge badge-cyan">/accept-invite?token=...</span>
+                <h1 style="margin:6px 0 2px; font-size:20px;">Invited User Onboarding</h1>
+              </div>
+              ${state.latestGeneratedInvite ? `
+                <button class="btn btn-xs btn-emerald" onclick="openAcceptInviteWithLatest()">Load Latest Pending Invite</button>
+              ` : ''}
+            </div>
+
+            <div class="flex gap-2 flex-wrap">
+              <input id="invite-url-bar" class="input mono" style="flex:1; min-width:240px; font-size:12px;" placeholder="Paste http://localhost:8000/accept-invite?token=..." value="${escapeHtml(state.acceptInviteInputUrl)}" />
+              <button class="btn btn-cyan" onclick="verifyInviteUrl(document.getElementById('invite-url-bar').value)">Verify Link</button>
+            </div>
+
+            ${statusBanner}
+          </section>
+
+          <!-- Password Setup Form (Only shown when token is valid) -->
+          ${check && check.status === 'valid' ? `
+            <section class="glass-panel p-6">
+              <form onsubmit="handleRedeemInvite(event)" class="flex-col gap-4">
+                <div class="grid-2">
+                  <div>
+                    <label class="field-label">Invited Email (Locked to Token)</label>
+                    <input class="input mono" type="email" value="${escapeHtml(check.invite.email)}" readonly />
+                  </div>
+                  <div>
+                    <label class="field-label">Assigned Role (Server-Controlled)</label>
+                    <div style="padding:8px 12px; border-radius:10px; background:rgba(6,10,22,0.75); border:1px solid var(--border-subtle);">
+                      <span class="badge ${check.invite.assigned_role === 'admin' ? 'badge-violet' : 'badge-cyan'}">
+                        ${check.invite.assigned_role === 'admin' ? 'Admin (Full Access)' : 'Normal User (Simple Access)'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label class="field-label" for="accept-fullname">Full Name</label>
+                  <input id="accept-fullname" class="input" type="text" required placeholder="e.g., Layla Hassan" />
+                </div>
+
+                <div class="grid-2">
+                  <div>
+                    <label class="field-label" for="accept-password">Create Password</label>
+                    <input id="accept-password" class="input" type="password" required oninput="updateStrengthMeter()" placeholder="Minimum 8 characters" />
+                    <div class="strength-track"><div id="strength-fill" class="strength-fill"></div></div>
+                    <div id="strength-text" class="dim mt-2" style="font-size:11px;">Minimum 8 characters recommended</div>
+                  </div>
+                  <div>
+                    <label class="field-label" for="accept-confirm">Confirm Password</label>
+                    <input id="accept-confirm" class="input" type="password" required placeholder="Repeat password" />
+                  </div>
+                </div>
+
+                <button type="submit" class="btn btn-primary w-full" style="padding:11px;">Create Account &amp; Sign In</button>
+              </form>
+            </section>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    /* ---------------- SHARED VOICE & TEXT CHAT COMPONENT ---------------- */
+    function renderChatWorkspace(user, isAdminMode) {
+      ensureUserHasConversation(user.id);
+      const userConvs = db.conversations.filter(c => c.user_id === user.id);
+      const activeConv = userConvs.find(c => c.id === state.activeConvByUser[user.id]) || userConvs[0];
+
+      const waveBars = Array.from({ length: 12 }, (_, i) =>
+        `<span class="wave-bar" style="animation-delay:${(i * 0.06).toFixed(2)}s; background:${isAdminMode ? 'var(--violet)' : 'var(--cyan)'};"></span>`
+      ).join('');
+
+      const execDoc = db.documents.find(d => d.filename === 'Exec_Comp_2026.pdf');
+      const execIsPublic = execDoc && execDoc.visibility === 'public';
+
+      return `
+        <div class="workspace-grid">
+          <!-- Personal Conversation Sidebar (Scoped WHERE user_id = current_user.id) -->
+          <aside class="glass-panel p-4 flex-col justify-between gap-4">
+            <div class="flex-col gap-3">
+              <button class="btn ${isAdminMode ? 'btn-violet' : 'btn-cyan'} w-full" onclick="createNewConversation()">+ New Chat</button>
+              <div class="flex items-center justify-between">
+                <span class="mono dim" style="font-size:10px; text-transform:uppercase;">My Chat History</span>
+                <span class="mono dim" style="font-size:10px;">user_id scoped</span>
+              </div>
+              <div class="flex-col gap-2">
+                ${userConvs.map(c => {
+                  const active = c.id === activeConv.id;
+                  return `
+                    <div class="glass-card flex items-center justify-between gap-2" style="padding:8px 10px; cursor:pointer; border-color:${active ? (isAdminMode ? 'var(--violet-border)' : 'var(--cyan-border)') : 'var(--border-subtle)'}; background:${active ? 'rgba(30,44,72,0.8)' : 'var(--glass-card)'};" onclick="state.activeConvByUser['${user.id}']='${c.id}'; render();">
+                      <div class="truncate" style="flex:1;">
+                        <div class="truncate" style="font-size:12px; font-weight:${active ? '600' : '500'}; color:#fff;">${escapeHtml(c.title)}</div>
+                        <div class="dim" style="font-size:10px;">${escapeHtml(c.updated_at)}</div>
+                      </div>
+                      <button class="btn btn-xs btn-ghost" title="Delete own chat" onclick="event.stopPropagation(); deleteOwnConversation('${c.id}')" style="padding:3px 6px; color:var(--text-muted);">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+                      </button>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            ${!isAdminMode ? `
+              <div class="flex-col gap-2" style="border-top:1px solid var(--border-subtle); padding-top:12px;">
+                <div class="flex items-center justify-between">
+                  <span class="dim" style="font-size:11px;">Security Verification</span>
+                  <span class="proto-tag">PROTOTYPE ONLY</span>
+                </div>
+                <button class="btn btn-sm btn-rose mono w-full" onclick="testUnauthorized403()" style="justify-content:space-between;">
+                  <span>Test 403: /api/admin/settings</span>
+                  <span>403</span>
+                </button>
+              </div>
+            ` : `
+              <div class="glass-card p-3" style="font-size:11.5px;">
+                <div style="font-weight:700; color:var(--violet);">Admin Retrieval Scope</div>
+                <div class="muted mt-2">Seeing both <span class="mono" style="color:var(--emerald);">public</span> and <span class="mono" style="color:var(--violet);">admin_only</span> documents + per-response latency pills.</div>
+              </div>
+            `}
+          </aside>
+
+          <!-- Main Voice + Text RAG Stage -->
+          <section class="glass-panel flex-col" style="overflow:hidden;">
+            <!-- Header -->
+            <div class="p-4 flex items-center justify-between flex-wrap gap-2" style="border-bottom:1px solid var(--border-subtle);">
+              <div class="flex items-center gap-2">
+                <span class="dot ${isAdminMode ? 'dot-violet' : 'dot-cyan'}"></span>
+                <div>
+                  <div style="font-weight:700; font-size:14px;">${escapeHtml(db.ai_settings.assistant_name)} ${isAdminMode ? '<span class="badge badge-violet" style="margin-left:6px;">ADMIN MODE</span>' : '<span class="badge badge-cyan" style="margin-left:6px;">SIMPLE ACCESS</span>'}</div>
+                  <div class="dim" style="font-size:11.5px;">
+                    ${isAdminMode
+                      ? `Model: ${escapeHtml(db.ai_settings.llm_model)} • Voice: ${escapeHtml(db.ai_settings.tts_voice)}`
+                      : 'Distraction-free voice & text assistant • Zero admin settings exposed'}
+                  </div>
+                </div>
+              </div>
+              <span class="badge ${isAdminMode ? 'badge-violet' : 'badge-emerald'}">
+                Scope: ${isAdminMode ? 'Public + Admin-Only' : 'Public Docs Only'}
+              </span>
+            </div>
+
+            <!-- Interactive Voice Orb Header Strip -->
+            <div class="p-4 flex items-center justify-between flex-wrap gap-4" style="background:rgba(6,10,22,0.52); border-bottom:1px solid var(--border-subtle);">
+              <div class="flex items-center gap-4">
+                <button class="voice-orb ${isAdminMode ? 'admin-orb' : ''} ${state.voiceState}" onclick="runVoiceOrbDemo(${isAdminMode})" title="Click to simulate voice listening & speaking">
+                  <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                    <line x1="12" y1="19" x2="12" y2="23"/>
+                  </svg>
+                </button>
+                <div>
+                  <div class="waveform ${state.voiceState !== 'idle' ? 'active' : ''}" style="justify-content:flex-start;">${waveBars}</div>
+                  <div class="mono mt-2" style="font-size:11px; color:${state.voiceState === 'idle' ? 'var(--text-secondary)' : 'var(--cyan)'}; text-transform:uppercase; letter-spacing:0.06em;">
+                    ${state.voiceState === 'listening' ? 'Listening to microphone…' : state.voiceState === 'speaking' ? `Streaming TTS (${escapeHtml(db.ai_settings.tts_voice)})…` : 'Click Voice Orb or send a query below'}
+                  </div>
+                </div>
+              </div>
+
+              <!-- Quick-Test Query Chips -->
+              <div class="flex flex-wrap gap-2" style="max-width:520px;">
+                <button class="btn btn-xs btn-emerald" onclick="sendRagQuery('What is the remote work policy?')">What is the remote work policy?</button>
+                <button class="btn btn-xs ${execIsPublic || isAdminMode ? 'btn-cyan' : 'btn-amber'}" onclick="sendRagQuery('What are the executive bonus tiers?')">
+                  What are the executive bonus tiers? ${!isAdminMode && !execIsPublic ? '(Admin-Only)' : '(Allowed)'}
+                </button>
+                <button class="btn btn-xs" onclick="sendRagQuery('Hi, who are you?')">Hi, who are you?</button>
+              </div>
+            </div>
+
+            <!-- Messages List -->
+            <div class="chat-scroll">
+              ${activeConv.messages.length === 0
+                ? `<div class="dim" style="text-align:center; padding:42px 16px;">Ask a question using the quick-test chips or type below to see pre-retrieval RBAC filtering in action.</div>`
+                : activeConv.messages.map(m => `
+                  <div class="msg-row ${m.role}">
+                    <div class="msg-bubble ${m.role} ${m.abstain ? 'abstain' : ''}">
+                      <div>${escapeHtml(m.text)}</div>
+                      ${m.role === 'assistant' ? `
+                        <div class="flex flex-wrap gap-2 mt-2">
+                          ${m.citation ? `<span class="badge badge-cyan">Citation: ${escapeHtml(m.citation)}</span>` : ''}
+                          ${m.abstain ? `<span class="badge badge-rose">Deterministic Abstention Gate (LLM Bypassed)</span>` : ''}
+                        </div>
+                        ${isAdminMode && m.debug ? `
+                          <div class="debug-pill">
+                            <span>Chunks: <strong>${m.debug.chunks}</strong></span>
+                            <span>Filter: <strong>${escapeHtml(m.debug.scope)}</strong></span>
+                            <span>RAG: <strong>${m.debug.ragMs}ms</strong></span>
+                            <span>TTFT: <strong>${m.debug.ttftMs}ms</strong></span>
+                            <span>TTS: <strong>${m.debug.ttsMs}ms</strong></span>
+                          </div>
+                        ` : ''}
+                      ` : ''}
+                    </div>
+                  </div>
+                `).join('')}
+            </div>
+
+            <!-- Input Composer -->
+            <form onsubmit="event.preventDefault(); const inp=document.getElementById('chat-composer'); sendRagQuery(inp.value); inp.value='';" class="p-4 flex gap-2" style="border-top:1px solid var(--border-subtle); background:rgba(6,10,22,0.55);">
+              <input id="chat-composer" class="input" type="text" placeholder="Ask about remote work, VPN, executive bonus tiers, or M&A roadmap..." />
+              <button type="submit" class="btn btn-primary">Send</button>
+            </form>
+          </section>
+        </div>
+      `;
+    }
+
+    /* ---------------- VIEW 3B: ADMIN CONSOLE ---------------- */
+    function renderAdminWorkspace(admin) {
+      const pendingInvites = db.user_invitations.filter(i => !i.used_at && !i.revoked_at).length;
+      const tabs = [
+        { id: 'chat', label: 'Voice & Text Chat (Admin)', count: null },
+        { id: 'users', label: 'Users & Invites', count: `${db.users.length} / ${pendingInvites} pending` },
+        { id: 'kb', label: 'Knowledge Base', count: db.documents.length },
+        { id: 'settings', label: 'AI & Voice Settings', count: null },
+        { id: 'audit', label: 'Audit Logs', count: db.auth_audit_logs.length }
+      ];
+
+      let tabBody = '';
+      if (state.adminTab === 'chat') {
+        tabBody = renderChatWorkspace(admin, true);
+      } else if (state.adminTab === 'users') {
+        tabBody = renderAdminUsersTab(admin);
+      } else if (state.adminTab === 'kb') {
+        tabBody = renderAdminKbTab();
+      } else if (state.adminTab === 'settings') {
+        tabBody = renderAdminSettingsTab();
+      } else if (state.adminTab === 'audit') {
+        tabBody = renderAdminAuditTab();
+      }
+
+      return `
+        <div class="flex-col gap-4" style="flex:1;">
+          <div class="subnav">
+            ${tabs.map(t => `
+              <button class="subnav-btn ${state.adminTab === t.id ? 'active' : ''}" onclick="state.adminTab='${t.id}'; render();">
+                <span>${t.label}</span>
+                ${t.count !== null ? `<span class="badge badge-slate">${t.count}</span>` : ''}
+              </button>
+            `).join('')}
+          </div>
+          ${tabBody}
+        </div>
+      `;
+    }
+
+    function renderAdminUsersTab(admin) {
+      const latest = state.latestGeneratedInvite;
+      return `
+        <div class="flex-col gap-4">
+          <!-- Invite New User Card -->
+          <section class="glass-panel p-5 flex-col gap-4">
+            <div class="flex items-center justify-between flex-wrap gap-2">
+              <div>
+                <h2 style="margin:0; font-size:16px;">Invite New User (No SMTP Needed on Localhost)</h2>
+                <p class="muted" style="margin:3px 0 0; font-size:12.5px;">Generates a single-use, expiring invite link. Only the <span class="mono" style="color:var(--cyan);">SHA-256 hash</span> is stored in <span class="mono">user_invitations</span>.</p>
+              </div>
+              <span class="badge badge-violet">POST /api/admin/invitations</span>
+            </div>
+
+            <form onsubmit="handleGenerateInvite(event)" class="flex flex-wrap gap-3 items-center">
+              <div style="flex:2; min-width:220px;">
+                <label class="field-label" for="invite-email">Invitee Email</label>
+                <input id="invite-email" class="input" type="email" required placeholder="new.teammate@company.com" />
+              </div>
+              <div style="flex:1; min-width:200px;">
+                <label class="field-label" for="invite-role">Assigned Role &amp; Expiry</label>
+                <select id="invite-role" class="select">
+                  <option value="user">Normal User (48h expiry)</option>
+                  <option value="admin">Admin (8h expiry)</option>
+                </select>
+              </div>
+              <div style="align-self:flex-end;">
+                <button type="submit" class="btn btn-primary">Generate Invite Link</button>
+              </div>
+            </form>
+
+            ${latest ? `
+              <div class="glass-card p-4 flex-col gap-3" style="border-color:var(--emerald-border); background:rgba(6,78,59,0.22);">
+                <div class="flex items-center justify-between flex-wrap gap-2">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="badge badge-emerald">ONE-TIME LOCALHOST INVITE READY</span>
+                    <strong style="font-size:13px;">${escapeHtml(latest.email)}</strong>
+                    <span class="badge ${latest.assigned_role === 'admin' ? 'badge-violet' : 'badge-cyan'}">${latest.assigned_role}</span>
+                  </div>
+                  <span class="dim" style="font-size:11px;">Raw token shown once — never persisted in SQLite</span>
+                </div>
+                <div class="mono" style="padding:9px 12px; border-radius:9px; background:rgba(5,8,18,0.85); border:1px solid var(--border-subtle); font-size:11.5px; color:var(--cyan); word-break:break-all;">
+                  ${escapeHtml(latest.url)}
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  <button class="btn btn-sm btn-cyan" onclick="copyTextToClipboard('${escapeHtml(latest.url)}', 'Invite Link Copied')">Copy Link</button>
+                  <button class="btn btn-sm btn-emerald" onclick="openAcceptInviteWithLatest()">Open Accept-Invite Screen (Test Onboarding)</button>
+                </div>
+              </div>
+            ` : ''}
+          </section>
+
+          <!-- Pending & Past Invitations Table -->
+          <section class="glass-panel p-5 flex-col gap-3">
+            <h3 style="margin:0; font-size:14.5px;">Pending &amp; Past Invitations</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Email</th>
+                    <th>Assigned Role</th>
+                    <th>SHA-256 Token Hash</th>
+                    <th>Expires At</th>
+                    <th>Status</th>
+                    <th style="text-align:right;">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${db.user_invitations.length === 0
+                    ? `<tr><td colspan="6" class="dim" style="text-align:center; padding:18px;">No invitations created yet. Generate one above to test the full onboarding lifecycle.</td></tr>`
+                    : db.user_invitations.map(inv => {
+                        const status = inv.revoked_at ? 'Revoked' : (inv.used_at ? 'Redeemed' : 'Pending');
+                        const badgeCls = status === 'Pending' ? 'badge-amber' : (status === 'Redeemed' ? 'badge-emerald' : 'badge-rose');
+                        return `
+                          <tr>
+                            <td class="mono" style="color:#fff;">${escapeHtml(inv.email)}</td>
+                            <td><span class="badge ${inv.assigned_role === 'admin' ? 'badge-violet' : 'badge-cyan'}">${inv.assigned_role}</span></td>
+                            <td class="mono muted">${escapeHtml(inv.token_hash.slice(0, 18))}…</td>
+                            <td class="mono dim">${escapeHtml(inv.expires_at)}</td>
+                            <td><span class="badge ${badgeCls}">${status}</span></td>
+                            <td style="text-align:right;">
+                              ${status === 'Pending'
+                                ? `<button class="btn btn-xs btn-rose" onclick="handleRevokeInvite('${inv.id}')">Revoke</button>`
+                                : `<span class="dim mono" style="font-size:11px;">${escapeHtml(inv.used_at || inv.revoked_at)}</span>`}
+                            </td>
+                          </tr>
+                        `;
+                      }).join('')}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Registered Users Table -->
+          <section class="glass-panel p-5 flex-col gap-3">
+            <h3 style="margin:0; font-size:14.5px;">Registered Users (${db.users.length})</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>Role</th>
+                    <th>Status</th>
+                    <th>token_version</th>
+                    <th>Last Login</th>
+                    <th style="text-align:right;">Governance Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${db.users.map(u => {
+                    const isSelf = u.id === admin.id;
+                    return `
+                      <tr>
+                        <td>
+                          <div style="font-weight:600; color:#fff;">${escapeHtml(u.full_name)} ${isSelf ? '<span class="badge badge-slate" style="margin-left:4px;">YOU</span>' : ''}</div>
+                          <div class="mono dim" style="font-size:11px;">${escapeHtml(u.email)}</div>
+                        </td>
+                        <td><span class="badge ${u.role === 'admin' ? 'badge-violet' : 'badge-cyan'}">${u.role}</span></td>
+                        <td><span class="badge ${u.is_active ? 'badge-emerald' : 'badge-rose'}">${u.is_active ? 'Active' : 'Deactivated'}</span></td>
+                        <td class="mono" style="color:var(--cyan);">v${u.token_version}</td>
+                        <td class="mono dim">${escapeHtml(u.last_login_at || 'Never')}</td>
+                        <td style="text-align:right;">
+                          <div class="flex gap-2" style="justify-content:flex-end;">
+                            <button class="btn btn-xs btn-violet" ${isSelf ? 'disabled title="Cannot demote own active admin session"' : ''} onclick="toggleUserRole('${u.id}')">
+                              ${u.role === 'admin' ? 'Demote to User' : 'Promote to Admin'}
+                            </button>
+                            <button class="btn btn-xs ${u.is_active ? 'btn-rose' : 'btn-emerald'}" ${isSelf ? 'disabled title="Cannot deactivate own active admin session"' : ''} onclick="toggleUserActive('${u.id}')">
+                              ${u.is_active ? 'Deactivate' : 'Reactivate'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      `;
+    }
+
+    function renderAdminKbTab() {
+      return `
+        <div class="flex-col gap-4">
+          <section class="glass-panel p-5 flex-col gap-3">
+            <div class="flex items-center justify-between flex-wrap gap-2">
+              <div>
+                <h2 style="margin:0; font-size:16px;">Knowledge Base &amp; Pre-Retrieval Visibility</h2>
+                <p class="muted" style="margin:3px 0 0; font-size:12.5px;">Toggle <span class="mono" style="color:#fff;">Exec_Comp_2026.pdf</span> to <strong>Public</strong>, then log in as Sarah Chen to see her query succeed immediately.</p>
+              </div>
+              <span class="badge badge-violet">Pre-Retrieval Metadata Tags</span>
+            </div>
+
+            <div class="flex-col gap-2">
+              ${db.documents.map(d => `
+                <div class="glass-card p-4 flex items-center justify-between flex-wrap gap-3">
+                  <div style="flex:1; min-width:240px;">
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <span class="mono" style="font-weight:700; color:#fff;">${escapeHtml(d.filename)}</span>
+                      <span class="badge badge-slate">${d.chunks} chunks</span>
+                    </div>
+                    <div class="muted mt-2" style="font-size:12px;">${escapeHtml(d.content)}</div>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button class="switch-btn ${d.visibility}" onclick="toggleDocVisibility('${d.id}')" title="Click to toggle document visibility">
+                      <span class="switch-knob"></span>
+                      <span>${d.visibility === 'public' ? 'PUBLIC' : 'ADMIN ONLY'}</span>
+                    </button>
+                    <button class="btn btn-xs btn-rose" onclick="deleteDocument('${d.id}')">Delete</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </section>
+
+          <!-- Upload Simulated PDF -->
+          <section class="glass-panel p-5">
+            <h3 style="margin:0 0 12px; font-size:14.5px;">Upload &amp; Index Simulated PDF</h3>
+            <form onsubmit="handleUploadDoc(event)" class="flex-col gap-3">
+              <div class="grid-2">
+                <div>
+                  <label class="field-label" for="kb-filename">PDF Filename</label>
+                  <input id="kb-filename" class="input" type="text" required placeholder="e.g., Q1_Travel_Policy.pdf" />
+                </div>
+                <div>
+                  <label class="field-label" for="kb-visibility">Visibility Scope</label>
+                  <select id="kb-visibility" class="select">
+                    <option value="public">Public (Normal Users + Admins)</option>
+                    <option value="admin_only">Admin Only</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label class="field-label" for="kb-keywords">Trigger Keywords (comma-separated)</label>
+                <input id="kb-keywords" class="input" type="text" placeholder="travel, flights, hotel, expenses" />
+              </div>
+              <div>
+                <label class="field-label" for="kb-content">Indexed Chunk Summary</label>
+                <textarea id="kb-content" class="textarea" rows="2" required placeholder="Grounded fact snippet returned when this PDF matches a query..."></textarea>
+              </div>
+              <div>
+                <button type="submit" class="btn btn-primary">Upload &amp; Index Document</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      `;
+    }
+
+    function renderAdminSettingsTab() {
+      const s = db.ai_settings;
+      return `
+        <section class="glass-panel p-5 flex-col gap-4">
+          <div>
+            <h2 style="margin:0; font-size:16px;">AI, Voice &amp; Persona Settings</h2>
+            <p class="muted" style="margin:3px 0 0; font-size:12.5px;">Managed exclusively on the backend. Normal users never receive model names, prompts, or provider API keys.</p>
+          </div>
+
+          <form onsubmit="handleSaveSettings(event)" class="flex-col gap-4">
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="set-name">Assistant Name</label>
+                <input id="set-name" class="input" type="text" value="${escapeHtml(s.assistant_name)}" />
+              </div>
+              <div>
+                <label class="field-label" for="set-model">LLM Model</label>
+                <select id="set-model" class="select">
+                  ${['gemini-3.8-flash', 'gemini-3.8-live', 'gpt-4o-realtime', 'claude-3-7-sonnet'].map(m => `<option ${s.llm_model === m ? 'selected' : ''}>${m}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="set-voice">TTS Neural Voice</label>
+                <select id="set-voice" class="select">
+                  ${['Zephyr (Neural Low-Latency)', 'Nova (Studio HD)', 'Aria (Enterprise Warm)', 'Onyx (Deep)'].map(v => `<option ${s.tts_voice === v ? 'selected' : ''}>${v}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="set-apikey">Write-Only Provider API Key (Current: <span class="mono">${escapeHtml(s.api_key_masked)}</span>)</label>
+                <input id="set-apikey" class="input mono" type="password" placeholder="Leave blank to keep existing encrypted key" />
+              </div>
+            </div>
+
+            <div>
+              <label class="field-label" for="set-persona">System Persona &amp; Grounding Rules</label>
+              <textarea id="set-persona" class="textarea" rows="3">${escapeHtml(s.persona_instructions)}</textarea>
+            </div>
+
+            <label class="glass-card p-4 flex items-center justify-between gap-3" style="cursor:pointer;">
+              <div>
+                <div style="font-weight:600; font-size:13px;">Strict Abstention Gate (100% Document Grounding)</div>
+                <div class="muted" style="font-size:11.5px;">Never fall back to LLM guessing when pre-retrieval filtering yields 0 authorized chunks.</div>
+              </div>
+              <input id="set-abstention" type="checkbox" ${s.strict_abstention ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--violet);" />
+            </label>
+
+            <div>
+              <button type="submit" class="btn btn-primary">Save Settings</button>
+            </div>
+          </form>
+        </section>
+      `;
+    }
+
+    function renderAdminAuditTab() {
+      const actions = ['ALL', ...Array.from(new Set(db.auth_audit_logs.map(l => l.action)))];
+      const filtered = db.auth_audit_logs.filter(l => {
+        const matchAction = state.auditFilter === 'ALL' || l.action === state.auditFilter;
+        const q = state.auditSearch.trim().toLowerCase();
+        const matchSearch = !q || l.actor.toLowerCase().includes(q) || l.action.toLowerCase().includes(q) || l.target.toLowerCase().includes(q) || l.details.toLowerCase().includes(q);
+        return matchAction && matchSearch;
+      });
+
+      const actionBadgeClass = (act) => {
+        if (act.includes('403') || act.includes('FAILED') || act.includes('DEACTIVATED') || act.includes('REVOKED') || act.includes('ABSTENTION')) return 'badge-rose';
+        if (act.includes('INVITED') || act.includes('CHANGED') || act.includes('SETTINGS')) return 'badge-amber';
+        return 'badge-emerald';
+      };
+
+      return `
+        <section class="glass-panel p-5 flex-col gap-4">
+          <div class="flex items-center justify-between flex-wrap gap-3">
+            <div>
+              <h2 style="margin:0; font-size:16px;">Append-Only Security &amp; Governance Audit Logs</h2>
+              <p class="muted" style="margin:3px 0 0; font-size:12.5px;">Captures policy decisions, 403 denials, invites, role changes, and abstention events.</p>
+            </div>
+            <div class="flex gap-2 flex-wrap">
+              <select class="select" style="width:auto;" onchange="state.auditFilter=this.value; render();">
+                ${actions.map(a => `<option value="${a}" ${state.auditFilter === a ? 'selected' : ''}>${a}</option>`).join('')}
+              </select>
+              <input class="input" style="width:210px;" placeholder="Filter logs..." value="${escapeHtml(state.auditSearch)}" oninput="state.auditSearch=this.value; render();" />
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Timestamp</th>
+                  <th>Actor</th>
+                  <th>Action</th>
+                  <th>Target</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${filtered.map(l => `
+                  <tr>
+                    <td class="mono dim">${escapeHtml(l.timestamp)}</td>
+                    <td class="mono" style="color:#fff;">${escapeHtml(l.actor)}</td>
+                    <td><span class="badge ${actionBadgeClass(l.action)}">${escapeHtml(l.action)}</span></td>
+                    <td class="mono muted">${escapeHtml(l.target)}</td>
+                    <td style="color:var(--text-secondary);">${escapeHtml(l.details)}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      `;
+    }
+
+    /* ---------------- VIEW 4: SQLITE DB INSPECTOR ---------------- */
+    function renderDbInspectorView() {
+      const dbTabs = [
+        { id: 'users', label: `users (${db.users.length})` },
+        { id: 'user_invitations', label: `user_invitations (${db.user_invitations.length})` },
+        { id: 'auth_audit_logs', label: `auth_audit_logs (${db.auth_audit_logs.length})` }
+      ];
+
+      let tableHtml = '';
+      if (state.dbTab === 'users') {
+        tableHtml = `
+          <table>
+            <thead>
+              <tr><th>id</th><th>email</th><th>full_name</th><th>password_hash (Argon2id PHC)</th><th>role</th><th>is_active</th><th>token_version</th><th>last_login_at</th></tr>
+            </thead>
+            <tbody class="mono">
+              ${db.users.map(u => `
+                <tr>
+                  <td class="dim">${escapeHtml(u.id)}</td>
+                  <td style="color:#fff;">${escapeHtml(u.email)}</td>
+                  <td style="font-family:var(--font-sans);">${escapeHtml(u.full_name)}</td>
+                  <td style="color:var(--emerald); max-width:300px; word-break:break-all;">${escapeHtml(u.password_hash)}</td>
+                  <td><span class="badge ${u.role === 'admin' ? 'badge-violet' : 'badge-cyan'}">${u.role}</span></td>
+                  <td><span class="badge ${u.is_active ? 'badge-emerald' : 'badge-rose'}">${u.is_active}</span></td>
+                  <td style="color:var(--cyan);">${u.token_version}</td>
+                  <td class="dim">${escapeHtml(u.last_login_at || 'NULL')}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      } else if (state.dbTab === 'user_invitations') {
+        tableHtml = `
+          <table>
+            <thead>
+              <tr><th>id</th><th>email</th><th>assigned_role</th><th>token_hash (SHA-256 Only)</th><th>invited_by</th><th>expires_at</th><th>used_at</th><th>revoked_at</th></tr>
+            </thead>
+            <tbody class="mono">
+              ${db.user_invitations.length === 0
+                ? `<tr><td colspan="8" class="dim" style="text-align:center; padding:22px;">0 rows in user_invitations. Create an invite in Admin &gt; Users &amp; Invites to inspect live SHA-256 storage.</td></tr>`
+                : db.user_invitations.map(i => `
+                  <tr>
+                    <td class="dim">${escapeHtml(i.id)}</td>
+                    <td style="color:#fff;">${escapeHtml(i.email)}</td>
+                    <td><span class="badge ${i.assigned_role === 'admin' ? 'badge-violet' : 'badge-cyan'}">${i.assigned_role}</span></td>
+                    <td style="color:var(--amber); max-width:280px; word-break:break-all;">${escapeHtml(i.token_hash)}</td>
+                    <td class="muted">${escapeHtml(i.invited_by)}</td>
+                    <td class="dim">${escapeHtml(i.expires_at)}</td>
+                    <td style="color:var(--emerald);">${escapeHtml(i.used_at || 'NULL')}</td>
+                    <td style="color:var(--rose);">${escapeHtml(i.revoked_at || 'NULL')}</td>
+                  </tr>
+                `).join('')}
+            </tbody>
+          </table>
+        `;
+      } else {
+        tableHtml = `
+          <table>
+            <thead>
+              <tr><th>id</th><th>timestamp</th><th>actor</th><th>action</th><th>target</th><th>details</th></tr>
+            </thead>
+            <tbody class="mono">
+              ${db.auth_audit_logs.map(l => `
+                <tr>
+                  <td class="dim">${escapeHtml(l.id)}</td>
+                  <td class="dim">${escapeHtml(l.timestamp)}</td>
+                  <td style="color:#fff;">${escapeHtml(l.actor)}</td>
+                  <td style="color:var(--cyan);">${escapeHtml(l.action)}</td>
+                  <td class="muted">${escapeHtml(l.target)}</td>
+                  <td style="font-family:var(--font-sans); color:var(--text-secondary);">${escapeHtml(l.details)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      }
+
+      return `
+        <section class="glass-panel p-5 flex-col gap-4">
+          <div class="flex items-center justify-between flex-wrap gap-3">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="badge badge-cyan">SQLITE LIVE INSPECTOR</span>
+                <span class="mono muted" style="font-size:12px;">data/voicerag_auth.db</span>
+              </div>
+              <h2 style="margin:6px 0 2px; font-size:18px;">Database Storage Verification</h2>
+              <p class="muted" style="margin:0; font-size:12.5px;">Verify that plaintext passwords and raw invite tokens are <strong>never</strong> persisted—only Argon2id PHC hashes and SHA-256 hex digests.</p>
+            </div>
+            <div class="subnav">
+              ${dbTabs.map(t => `
+                <button class="subnav-btn mono ${state.dbTab === t.id ? 'active' : ''}" style="font-size:11.5px;" onclick="state.dbTab='${t.id}'; render();">${t.label}</button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="table-wrap">${tableHtml}</div>
+        </section>
+      `;
+    }
+
+    /* ---------------- MASTER RENDER ---------------- */
+    function render() {
+      renderTopBar();
+      renderTraceDrawer();
+
+      const root = document.getElementById('app-root');
+      if (state.currentView === 'login') {
+        root.innerHTML = renderLoginView();
+      } else if (state.currentView === 'accept-invite') {
+        root.innerHTML = renderAcceptInviteView();
+      } else if (state.currentView === 'db') {
+        root.innerHTML = renderDbInspectorView();
+      } else if (state.currentView === 'workspace') {
+        const user = getCurrentUser();
+        if (!user) {
+          root.innerHTML = `
+            <div class="glass-panel p-6" style="max-width:520px; margin:40px auto; text-align:center;">
+              <span class="badge badge-amber">AUTH REQUIRED (401)</span>
+              <h2 style="margin:10px 0 6px;">Sign in to access your workspace</h2>
+              <p class="muted" style="margin:0 0 16px;">Unauthenticated requests to protected workspaces redirect to <span class="mono">/login</span>.</p>
+              <button class="btn btn-primary" onclick="navigateTo('login')">Go to Login Screen</button>
+            </div>
+          `;
+        } else if (user.role === 'admin') {
+          root.innerHTML = renderAdminWorkspace(user);
+        } else {
+          root.innerHTML = renderChatWorkspace(user, false);
+        }
+      }
+    }
+
+    window.addEventListener('DOMContentLoaded', render);
+  </script>
+</body>
+</html>

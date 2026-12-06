@@ -13,9 +13,12 @@ import {
   Moon,
   Shield,
   BookOpen,
+  LogOut,
+  User as UserIcon,
 } from "lucide-react";
 import { SidebarShell } from "@/components/ui/SidebarShell";
 import { Modal } from "@/components/ui/Modal";
+import { useAuth } from "@/context/AuthContext";
 
 export interface SessionItem {
   session_id: string;
@@ -53,6 +56,13 @@ export function ClientSidebar({
   const [sessionToDelete, setSessionToDelete] = useState<SessionItem | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isDark, setIsDark] = useState(true);
+  const { user, isAdmin, logout } = useAuth();
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  const handleLogout = async () => {
+    setIsLoggingOut(true);
+    await logout();
+  };
 
   // Toggle Theme
   const toggleTheme = () => {
@@ -224,7 +234,7 @@ export function ClientSidebar({
             <div>
               <span className="font-semibold text-sm text-content-primary tracking-tight">VoiceRag</span>
               <span className="ml-1.5 text-[10px] uppercase font-semibold text-content-muted px-1 py-0.2 rounded bg-surface-subtle border border-border">
-                Client
+                {isAdmin ? "Admin" : "Workspace"}
               </span>
             </div>
           </div>
@@ -267,15 +277,54 @@ export function ClientSidebar({
               )}
             </button>
 
-            {/* Admin Console Link */}
-            <Link
-              href="/admin"
-              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-content-secondary hover:text-accent hover:bg-accent-subtle transition-colors"
-              title="Admin Control Plane"
-            >
-              <Shield className="w-3.5 h-3.5 shrink-0" />
-              {!isCollapsed && <span>Admin Console</span>}
-            </Link>
+            {/* Admin Console Link — strictly hidden from non-admin users */}
+            {isAdmin && (
+              <Link
+                href="/admin"
+                data-testid="nav-admin-console"
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-content-secondary hover:text-accent hover:bg-accent-subtle transition-colors"
+                title="Admin Control Plane"
+              >
+                <Shield className="w-3.5 h-3.5 shrink-0" />
+                {!isCollapsed && <span>Admin Console</span>}
+              </Link>
+            )}
+
+            {/* Authenticated User Identity & Sign Out */}
+            {user && (
+              <div className="pt-2 mt-1 border-t border-border space-y-1">
+                {!isCollapsed && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-surface-subtle/60 border border-border/60 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <UserIcon className="w-3.5 h-3.5 text-content-muted shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-medium text-content-primary truncate">
+                          {user.full_name || user.email}
+                        </div>
+                        <div className="text-[10px] text-content-muted truncate">{user.email}</div>
+                      </div>
+                    </div>
+                    <span
+                      data-testid="sidebar-role-badge"
+                      className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-surface border border-border text-content-secondary shrink-0"
+                    >
+                      {user.role}
+                    </span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  disabled={isLoggingOut}
+                  data-testid="sidebar-signout-btn"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-danger-content hover:bg-danger/10 transition-colors"
+                  title="Sign Out"
+                >
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  {!isCollapsed && <span>{isLoggingOut ? "Signing out..." : "Sign Out"}</span>}
+                </button>
+              </div>
+            )}
           </div>
         }
       >

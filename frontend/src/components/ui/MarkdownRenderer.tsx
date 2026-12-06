@@ -2,28 +2,45 @@
 
 import React from "react";
 
+interface CitationRef {
+  chunk_id: string;
+  source_file?: string;
+  text?: string;
+}
+
 interface MarkdownRendererProps {
   content: string;
+  citations?: CitationRef[];
   onCitationClick?: (index: number) => void;
   className?: string;
 }
 
 export function MarkdownRenderer({
   content,
+  citations,
   onCitationClick,
   className = "",
 }: MarkdownRendererProps) {
   if (!content) return null;
 
-  // Render paragraphs, lists, bold/code, and citation pills [1], [2]
+  const resolveChunkIndex = (rawId: string): number | null => {
+    if (!citations || citations.length === 0) return null;
+    const normalized = rawId.trim().replace(/^chunk_/, "");
+    const idx = citations.findIndex((c) => {
+      const cid = (c.chunk_id || "").trim();
+      return cid === rawId.trim() || cid === normalized || cid.replace(/^chunk_/, "") === normalized;
+    });
+    return idx !== -1 ? idx + 1 : null;
+  };
+
+  // Render inline citation pills [1], [2], legacy [chunk_uuid], **bold**, and `code`
   const renderFormattedText = (text: string) => {
-    // Regex for citation numbers [1], [2] or chunks
-    const parts = text.split(/(\[\d+\])/g);
+    const parts = text.split(/(`?\[(?:\d+|chunk_[^\]\s]+(?:\s*,\s*chunk_[^\]\s]+)*)\]`?)/g);
 
     return parts.map((part, i) => {
-      const match = part.match(/^\[(\d+)\]$/);
-      if (match) {
-        const citationNum = parseInt(match[1], 10);
+      const numMatch = part.match(/^`?\[(\d+)\]`?$/);
+      if (numMatch) {
+        const citationNum = parseInt(numMatch[1], 10);
         return (
           <button
             key={i}
@@ -37,7 +54,29 @@ export function MarkdownRenderer({
         );
       }
 
-      // Format bold text **bold**
+      const chunkMatch = part.match(/^`?\[(chunk_[^\]]+)\]`?$/);
+      if (chunkMatch) {
+        const chunkIds = chunkMatch[1].split(/\s*,\s*/);
+        return (
+          <React.Fragment key={i}>
+            {chunkIds.map((cid, cIdx) => {
+              const resolvedNum = resolveChunkIndex(cid);
+              return (
+                <button
+                  key={`${i}-c-${cIdx}`}
+                  type="button"
+                  onClick={() => resolvedNum && onCitationClick && onCitationClick(resolvedNum)}
+                  className="inline-flex items-center justify-center mx-1 px-1.5 py-0.2 text-[11px] font-semibold bg-accent-subtle text-accent hover:bg-accent hover:text-white border border-accent/20 rounded-md transition-all select-none align-baseline cursor-pointer"
+                  title={resolvedNum ? `View Source [${resolvedNum}]` : "Verified Source"}
+                >
+                  {resolvedNum ?? "•"}
+                </button>
+              );
+            })}
+          </React.Fragment>
+        );
+      }
+
       const boldParts = part.split(/(\*\*[^*]+\*\*)/g);
       return boldParts.map((subPart, j) => {
         if (subPart.startsWith("**") && subPart.endsWith("**")) {
@@ -48,7 +87,6 @@ export function MarkdownRenderer({
           );
         }
 
-        // Format inline code `code`
         const codeParts = subPart.split(/(`[^`]+`)/g);
         return codeParts.map((inlinePart, k) => {
           if (inlinePart.startsWith("`") && inlinePart.endsWith("`")) {
@@ -67,76 +105,152 @@ export function MarkdownRenderer({
     });
   };
 
-  // Split content into blocks: code blocks, headings, unordered lists, ordered lists, paragraphs
-  const blocks = content.split(/\n\n+/);
+  // Line-oriented block parser so headings, horizontal rules, nested bullets, and ordered lists
+  // render cleanly even when separated by single newlines instead of blank lines.
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const nodes: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Fenced code blocks ```
+    if (trimmed.startsWith("```")) {
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      nodes.push(
+        <div key={`code-${i}`} className="my-3 overflow-hidden rounded-lg border border-border bg-surface-subtle">
+          {lang && (
+            <div className="px-3.5 py-1 text-xs font-mono uppercase tracking-wider text-content-muted border-b border-border/60">
+              {lang}
+            </div>
+          )}
+          <pre className="p-3.5 overflow-x-auto text-xs font-mono text-content-primary">
+            <code>{codeLines.join("\n")}</code>
+          </pre>
+        </div>
+      );
+      continue;
+    }
+
+    // Horizontal rule --- / ***
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      nodes.push(<hr key={`hr-${i}`} className="border-border my-2" />);
+      i++;
+      continue;
+    }
+
+    // Headings (#, ##, ###)
+    if (trimmed.startsWith("### ")) {
+      nodes.push(
+        <h4 key={`h4-${i}`} className="text-base font-semibold text-content-primary mt-3 mb-1">
+          {renderFormattedText(trimmed.slice(4))}
+        </h4>
+      );
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith("## ")) {
+      nodes.push(
+        <h3 key={`h3-${i}`} className="text-lg font-bold text-content-primary mt-4 mb-1">
+          {renderFormattedText(trimmed.slice(3))}
+        </h3>
+      );
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith("# ")) {
+      nodes.push(
+        <h2 key={`h2-${i}`} className="text-xl font-bold text-content-primary mt-4 mb-1.5">
+          {renderFormattedText(trimmed.slice(2))}
+        </h2>
+      );
+      i++;
+      continue;
+    }
+
+    // Bullet lists (- or *, including indented sub-bullets)
+    if (/^[-*]\s+/.test(trimmed)) {
+      const listItems: { text: string; indented: boolean }[] = [];
+      while (i < lines.length) {
+        const curRaw = lines[i];
+        const curTrimmed = curRaw.trim();
+        if (!/^[-*]\s+/.test(curTrimmed)) break;
+        const indented = /^\s{2,}[-*]\s+/.test(curRaw);
+        listItems.push({
+          text: curTrimmed.replace(/^[-*]\s+/, ""),
+          indented,
+        });
+        i++;
+      }
+      nodes.push(
+        <ul key={`ul-${i}`} className="list-disc pl-5 space-y-1 my-1.5 text-content-secondary">
+          {listItems.map((item, itemIdx) => (
+            <li key={itemIdx} className={item.indented ? "ml-5" : ""}>
+              {renderFormattedText(item.text)}
+            </li>
+          ))}
+        </ul>
+      );
+      continue;
+    }
+
+    // Ordered lists (1. ..., 2. ...)
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const listItems: string[] = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        listItems.push(lines[i].trim().replace(/^\d+\.\s+/, ""));
+        i++;
+      }
+      nodes.push(
+        <ol key={`ol-${i}`} className="list-decimal pl-5 space-y-1 my-1.5 text-content-secondary">
+          {listItems.map((item, itemIdx) => (
+            <li key={itemIdx}>{renderFormattedText(item)}</li>
+          ))}
+        </ol>
+      );
+      continue;
+    }
+
+    // Standard paragraph (coalesce consecutive plain text lines)
+    const paraLines: string[] = [];
+    while (i < lines.length) {
+      const curTrimmed = lines[i].trim();
+      if (
+        !curTrimmed ||
+        curTrimmed.startsWith("```") ||
+        curTrimmed.startsWith("#") ||
+        /^(-{3,}|\*{3,})$/.test(curTrimmed) ||
+        /^[-*]\s+/.test(curTrimmed) ||
+        /^\d+\.\s+/.test(curTrimmed)
+      ) {
+        break;
+      }
+      paraLines.push(curTrimmed);
+      i++;
+    }
+    nodes.push(
+      <p key={`p-${i}`} className="leading-relaxed">
+        {renderFormattedText(paraLines.join(" "))}
+      </p>
+    );
+  }
 
   return (
-    <div className={`space-y-3.5 text-sm leading-relaxed text-content-primary ${className}`}>
-      {blocks.map((block, idx) => {
-        const trimmed = block.trim();
-        if (!trimmed) return null;
-
-        // Fenced code blocks ```
-        if (trimmed.startsWith("```") && trimmed.endsWith("```")) {
-          const lines = trimmed.slice(3, -3).trim().split("\n");
-          const lang = lines[0].match(/^[a-z]+/i) ? lines[0] : "";
-          const code = lang ? lines.slice(1).join("\n") : lines.join("\n");
-          return (
-            <div key={idx} className="my-3 overflow-hidden rounded-lg border border-border bg-surface-subtle">
-              {lang && (
-                <div className="px-3.5 py-1 text-xs font-mono uppercase tracking-wider text-content-muted border-b border-border/60">
-                  {lang}
-                </div>
-              )}
-              <pre className="p-3.5 overflow-x-auto text-xs font-mono text-content-primary">
-                <code>{code}</code>
-              </pre>
-            </div>
-          );
-        }
-
-        // Headings
-        if (trimmed.startsWith("### ")) {
-          return (
-            <h4 key={idx} className="text-base font-semibold text-content-primary mt-4 mb-1">
-              {renderFormattedText(trimmed.replace("### ", ""))}
-            </h4>
-          );
-        }
-        if (trimmed.startsWith("## ")) {
-          return (
-            <h3 key={idx} className="text-lg font-bold text-content-primary mt-5 mb-1.5">
-              {renderFormattedText(trimmed.replace("## ", ""))}
-            </h3>
-          );
-        }
-        if (trimmed.startsWith("# ")) {
-          return (
-            <h2 key={idx} className="text-xl font-bold text-content-primary mt-6 mb-2">
-              {renderFormattedText(trimmed.replace("# ", ""))}
-            </h2>
-          );
-        }
-
-        // Bullet lists
-        if (trimmed.split("\n").every((line) => line.trim().startsWith("- ") || line.trim().startsWith("* "))) {
-          const items = trimmed.split("\n").map((line) => line.trim().replace(/^[-*]\s+/, ""));
-          return (
-            <ul key={idx} className="list-disc pl-5 space-y-1 my-2 text-content-secondary">
-              {items.map((item, itemIdx) => (
-                <li key={itemIdx}>{renderFormattedText(item)}</li>
-              ))}
-            </ul>
-          );
-        }
-
-        // Standard paragraph
-        return (
-          <p key={idx} className="leading-relaxed">
-            {renderFormattedText(trimmed)}
-          </p>
-        );
-      })}
+    <div className={`space-y-2.5 text-sm leading-relaxed text-content-primary ${className}`}>
+      {nodes}
     </div>
   );
 }

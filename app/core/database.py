@@ -1,16 +1,41 @@
 import asyncio
 import aiosqlite
+import atexit
+import contextvars
 import logging
 import os
 import sqlite3
 import time
 import json
 import weakref
-from typing import List, Dict, Any, Tuple, Optional
+from datetime import datetime, timedelta, timezone
+from typing import List, Dict, Any, Tuple, Optional, Set
+
+_TELEMETRY_CTX: contextvars.ContextVar[Dict[str, Any]] = contextvars.ContextVar(
+    "voicerag_telemetry_ctx", default={}
+)
+
+
+def set_telemetry_context(**kwargs: Any) -> contextvars.Token:
+    cur = dict(_TELEMETRY_CTX.get() or {})
+    cur.update({k: v for k, v in kwargs.items() if v is not None})
+    return _TELEMETRY_CTX.set(cur)
+
+
+def get_telemetry_context() -> Dict[str, Any]:
+    return dict(_TELEMETRY_CTX.get() or {})
+
+
+def reset_telemetry_context(token: contextvars.Token) -> None:
+    _TELEMETRY_CTX.reset(token)
 
 logger = logging.getLogger("database")
 logging.getLogger("aiosqlite").setLevel(logging.WARNING)
-DB_PATH = os.path.abspath("./app.db")
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DB_PATH = os.path.abspath(os.environ.get("VOICERAG_APP_DB_PATH") or os.path.join(_PROJECT_ROOT, "app.db"))
+
+# Strong references for fire-and-forget telemetry tasks so GC never cancels active writes
+_BACKGROUND_TELEMETRY_TASKS: Set[asyncio.Task] = set()
 
 # Per-event-loop persistent SQLite connection + mutex lock to prevent per-turn connect overhead
 # while remaining safe across concurrent asyncio tasks and separate test event loops.
@@ -20,11 +45,24 @@ _loop_connections: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Tuple[a
 _loop_init_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
     weakref.WeakKeyDictionary()
 )
+_open_aiosqlite_conns: "weakref.WeakSet[aiosqlite.Connection]" = weakref.WeakSet()
+
+
+@atexit.register
+def _cleanup_aiosqlite_connections() -> None:
+    """Stop any lingering aiosqlite worker threads (e.g. from short-lived asyncio.run calls)."""
+    for conn in list(_open_aiosqlite_conns):
+        try:
+            if getattr(conn, "_running", False) or getattr(conn, "_connection", None) is not None:
+                conn.stop()
+        except Exception:
+            pass
 
 
 def init_db_sync():
     """Synchronously initializes local user-space SQLite tables and enables WAL mode."""
     with sqlite3.connect(DB_PATH, timeout=30.0) as db:
+        db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=NORMAL")
         db.execute("PRAGMA busy_timeout=30000")
@@ -32,9 +70,14 @@ def init_db_sync():
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id TEXT PRIMARY KEY,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                title TEXT
+                title TEXT,
+                user_id TEXT
             )
         """)
+        s_cols = [row[1] for row in db.execute("PRAGMA table_info(sessions)").fetchall()]
+        if "user_id" not in s_cols:
+            db.execute("ALTER TABLE sessions ADD COLUMN user_id TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_created ON sessions (user_id, created_at DESC)")
         db.execute("""
             CREATE TABLE IF NOT EXISTS chat_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -43,9 +86,10 @@ def init_db_sync():
                 content TEXT,
                 citations_json TEXT,
                 timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(session_id) REFERENCES sessions(session_id)
+                FOREIGN KEY(session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
             )
         """)
+        db.execute("CREATE INDEX IF NOT EXISTS idx_chat_history_session_id ON chat_history (session_id, id)")
         db.execute("""
             CREATE TABLE IF NOT EXISTS uploaded_documents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,62 +97,164 @@ def init_db_sync():
                 chunk_count INTEGER,
                 status TEXT,
                 uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                is_approved INTEGER DEFAULT 1
+                is_approved INTEGER DEFAULT 1,
+                visibility TEXT NOT NULL DEFAULT 'quarantined',
+                visibility_sync_status TEXT NOT NULL DEFAULT 'synced'
             )
         """)
-        # Idempotent migration for is_approved column
+        # Idempotent migrations for is_approved, visibility (fail-closed quarantine for legacy), and sync status
         cursor = db.execute("PRAGMA table_info(uploaded_documents)")
         cols = [row[1] for row in cursor.fetchall()]
         if "is_approved" not in cols:
             db.execute("ALTER TABLE uploaded_documents ADD COLUMN is_approved INTEGER DEFAULT 1")
             db.execute("UPDATE uploaded_documents SET is_approved = 1 WHERE is_approved IS NULL")
+        if "visibility" not in cols:
+            db.execute("ALTER TABLE uploaded_documents ADD COLUMN visibility TEXT NOT NULL DEFAULT 'quarantined'")
+            db.execute("UPDATE uploaded_documents SET visibility = 'quarantined' WHERE visibility IS NULL OR visibility = ''")
+        if "visibility_sync_status" not in cols:
+            db.execute("ALTER TABLE uploaded_documents ADD COLUMN visibility_sync_status TEXT NOT NULL DEFAULT 'needs_classification'")
+            db.execute("UPDATE uploaded_documents SET visibility_sync_status = 'needs_classification' WHERE visibility = 'quarantined'")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_uploaded_docs_vis_app ON uploaded_documents (visibility, is_approved)")
         db.execute("""
             CREATE TABLE IF NOT EXISTS api_usage_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 request_id TEXT,
                 conversation_id TEXT,
+                session_id TEXT DEFAULT NULL,
                 service_type TEXT NOT NULL,
+                channel TEXT DEFAULT NULL,
+                capability TEXT DEFAULT NULL,
+                operation TEXT DEFAULT NULL,
                 provider TEXT NOT NULL,
                 model_id TEXT NOT NULL,
-                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                timestamp TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
                 input_tokens INTEGER DEFAULT 0,
                 output_tokens INTEGER DEFAULT 0,
                 cached_tokens INTEGER DEFAULT 0,
+                thinking_tokens INTEGER DEFAULT 0,
                 audio_input_tokens INTEGER DEFAULT 0,
                 audio_output_tokens INTEGER DEFAULT 0,
                 audio_duration_seconds REAL DEFAULT 0.0,
                 character_count INTEGER DEFAULT 0,
+                billable_units REAL DEFAULT 0.0,
+                unit_type TEXT DEFAULT 'tokens',
                 cost_usd REAL DEFAULT 0.0,
-                pricing_version TEXT DEFAULT '2026-03-v1',
+                pricing_version TEXT DEFAULT '2026-04-v2',
+                pricing_status TEXT DEFAULT 'estimated',
+                usage_source TEXT DEFAULT 'estimated',
                 is_estimated INTEGER DEFAULT 0,
+                latency_ms REAL DEFAULT 0.0,
                 status TEXT DEFAULT 'success',
                 error_message TEXT DEFAULT NULL,
-                metadata_json TEXT DEFAULT '{}'
+                metadata_json TEXT DEFAULT '{}',
+                user_id TEXT DEFAULT NULL
             )
         """)
-        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_convo_ts ON api_usage_records (conversation_id, timestamp)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_ts ON api_usage_records (timestamp)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_provider_service ON api_usage_records (provider, service_type)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_request_id ON api_usage_records (request_id)")
-        # Idempotent migration to normalize provider names
+        u_cols = {row[1] for row in db.execute("PRAGMA table_info(api_usage_records)").fetchall()}
+        new_usage_cols = [
+            ("user_id", "TEXT DEFAULT NULL"),
+            ("session_id", "TEXT DEFAULT NULL"),
+            ("channel", "TEXT DEFAULT NULL"),
+            ("capability", "TEXT DEFAULT NULL"),
+            ("operation", "TEXT DEFAULT NULL"),
+            ("thinking_tokens", "INTEGER DEFAULT 0"),
+            ("billable_units", "REAL DEFAULT 0.0"),
+            ("unit_type", "TEXT DEFAULT 'tokens'"),
+            ("pricing_status", "TEXT DEFAULT 'estimated'"),
+            ("usage_source", "TEXT DEFAULT 'estimated'"),
+            ("latency_ms", "REAL DEFAULT 0.0"),
+        ]
+        added_cols = set()
+        for col_name, col_def in new_usage_cols:
+            if col_name not in u_cols:
+                db.execute(f"ALTER TABLE api_usage_records ADD COLUMN {col_name} {col_def}")
+                added_cols.add(col_name)
+
+        # Keep SQLite indexes active: normalize legacy space-separated timestamps to UTC ISO-8601 Z
+        db.execute(
+            """
+            UPDATE api_usage_records
+            SET timestamp = REPLACE(timestamp, ' ', 'T') || 'Z'
+            WHERE timestamp IS NOT NULL
+              AND LENGTH(timestamp) = 19
+              AND timestamp LIKE '____-__-__ __:__:__'
+            """
+        )
+
+        # Idempotent normalization of legacy provider aliases
         try:
-            db.execute("UPDATE api_usage_records SET provider = 'gemini' WHERE provider = 'google-gemini'")
-            db.execute("UPDATE api_usage_records SET provider = 'cheaperinference' WHERE provider = 'cheaper_inference'")
+            db.execute("UPDATE api_usage_records SET provider = 'gemini' WHERE provider IN ('google-gemini', 'google_gemini', 'google', 'gemini-live')")
+            db.execute("UPDATE api_usage_records SET provider = 'cheaperinference' WHERE provider IN ('cheaper_inference', 'cheaper-inference')")
+            db.execute("UPDATE api_usage_records SET provider = 'local' WHERE provider IN ('ollama', 'fastembed', 'silero')")
         except sqlite3.OperationalError:
             pass
 
+        # Honest legacy backfill for pre-migration rows (only when capability is NULL or columns just added)
+        if added_cols or db.execute("SELECT 1 FROM api_usage_records WHERE capability IS NULL LIMIT 1").fetchone():
+            db.execute(
+                """
+                UPDATE api_usage_records
+                SET
+                    session_id = COALESCE(session_id, conversation_id),
+                    capability = COALESCE(capability, CASE WHEN service_type = 'live' THEN 'live_model' ELSE service_type END),
+                    channel = COALESCE(channel, CASE
+                        WHEN service_type IN ('stt', 'tts') THEN 'voice_modular'
+                        WHEN service_type IN ('live', 'live_model') THEN 'voice_live'
+                        WHEN service_type IN ('embedding', 'rerank') THEN 'ingestion'
+                        ELSE 'text'
+                    END),
+                    operation = COALESCE(operation, CASE
+                        WHEN service_type = 'stt' THEN 'stt_transcribe'
+                        WHEN service_type = 'tts' THEN 'tts_synthesize'
+                        WHEN service_type IN ('live', 'live_model') THEN 'live_audio_turn'
+                        WHEN service_type = 'embedding' THEN 'kb_embed_query'
+                        WHEN service_type = 'rerank' THEN 'rerank'
+                        ELSE 'rag_synthesis'
+                    END),
+                    unit_type = CASE
+                        WHEN service_type = 'stt' AND COALESCE(audio_duration_seconds, 0) > 0 AND COALESCE(audio_input_tokens, 0) = 0 THEN 'audio_seconds'
+                        WHEN service_type = 'tts' AND COALESCE(character_count, 0) > 0 AND COALESCE(audio_output_tokens, 0) = 0 THEN 'characters'
+                        ELSE 'tokens'
+                    END,
+                    billable_units = CASE
+                        WHEN service_type = 'stt' AND COALESCE(audio_duration_seconds, 0) > 0 AND COALESCE(audio_input_tokens, 0) = 0 THEN audio_duration_seconds
+                        WHEN service_type = 'tts' AND COALESCE(character_count, 0) > 0 AND COALESCE(audio_output_tokens, 0) = 0 THEN character_count
+                        ELSE COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(thinking_tokens, 0) + COALESCE(audio_input_tokens, 0) + COALESCE(audio_output_tokens, 0)
+                    END,
+                    usage_source = CASE WHEN COALESCE(is_estimated, 0) = 1 THEN 'estimated' ELSE 'provider_exact' END,
+                    pricing_status = CASE
+                        WHEN LOWER(provider) = 'local' OR LOWER(model_id) LIKE '%qwen3%' OR LOWER(model_id) LIKE '%bge-%' THEN 'local_free'
+                        WHEN COALESCE(cost_usd, 0.0) = 0.0 AND status = 'success' THEN 'unpriced'
+                        WHEN COALESCE(is_estimated, 0) = 1 THEN 'estimated'
+                        ELSE 'exact'
+                    END
+                WHERE capability IS NULL
+                """
+            )
+
+        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_ts ON api_usage_records (timestamp)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_cap_ts ON api_usage_records (capability, timestamp)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_user_ts ON api_usage_records (user_id, timestamp)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_channel_ts ON api_usage_records (channel, timestamp)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_convo_ts ON api_usage_records (conversation_id, timestamp)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_provider_service ON api_usage_records (provider, service_type)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_request_id ON api_usage_records (request_id)")
+
+        db.execute("DROP VIEW IF EXISTS v_session_usage_summary")
         db.execute("""
-            CREATE VIEW IF NOT EXISTS v_session_usage_summary AS
+            CREATE VIEW v_session_usage_summary AS
             SELECT 
                 conversation_id,
                 COUNT(*) as total_requests,
                 SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) as failed_requests,
                 ROUND(SUM(cost_usd), 6) as total_cost_usd,
-                ROUND(SUM(CASE WHEN service_type = 'stt' THEN cost_usd ELSE 0.0 END), 6) as stt_cost_usd,
-                ROUND(SUM(CASE WHEN service_type = 'llm' THEN cost_usd ELSE 0.0 END), 6) as llm_cost_usd,
-                ROUND(SUM(CASE WHEN service_type = 'tts' THEN cost_usd ELSE 0.0 END), 6) as tts_cost_usd,
+                ROUND(SUM(CASE WHEN COALESCE(capability, service_type) = 'stt' THEN cost_usd ELSE 0.0 END), 6) as stt_cost_usd,
+                ROUND(SUM(CASE WHEN COALESCE(capability, service_type) = 'llm' THEN cost_usd ELSE 0.0 END), 6) as llm_cost_usd,
+                ROUND(SUM(CASE WHEN COALESCE(capability, service_type) = 'live_model' THEN cost_usd ELSE 0.0 END), 6) as live_model_cost_usd,
+                ROUND(SUM(CASE WHEN COALESCE(capability, service_type) = 'tts' THEN cost_usd ELSE 0.0 END), 6) as tts_cost_usd,
                 SUM(input_tokens) as total_input_tokens,
                 SUM(output_tokens) as total_output_tokens,
+                SUM(COALESCE(thinking_tokens, 0)) as total_thinking_tokens,
                 SUM(audio_input_tokens) as total_audio_input_tokens,
                 SUM(audio_output_tokens) as total_audio_output_tokens,
                 ROUND(SUM(audio_duration_seconds), 2) as total_audio_duration_seconds,
@@ -118,10 +264,12 @@ def init_db_sync():
             GROUP BY conversation_id
         """)
 
+        db.execute("DROP VIEW IF EXISTS v_provider_breakdown")
         db.execute("""
-            CREATE VIEW IF NOT EXISTS v_provider_breakdown AS
+            CREATE VIEW v_provider_breakdown AS
             SELECT 
                 provider,
+                COALESCE(capability, service_type) as capability,
                 service_type,
                 model_id,
                 COUNT(*) as total_requests,
@@ -129,10 +277,11 @@ def init_db_sync():
                 ROUND(SUM(cost_usd), 6) as total_cost_usd,
                 SUM(input_tokens) as total_input_tokens,
                 SUM(output_tokens) as total_output_tokens,
+                SUM(COALESCE(thinking_tokens, 0)) as total_thinking_tokens,
                 SUM(audio_input_tokens + audio_output_tokens) as total_audio_tokens,
                 ROUND(SUM(audio_duration_seconds), 2) as total_audio_duration_seconds
             FROM api_usage_records
-            GROUP BY provider, service_type, model_id
+            GROUP BY provider, COALESCE(capability, service_type), service_type, model_id
         """)
         db.commit()
 
@@ -169,8 +318,15 @@ async def get_db_connection() -> Tuple[aiosqlite.Connection, asyncio.Lock]:
                 return conn, lock
 
         t0 = time.perf_counter()
-        conn = await aiosqlite.connect(DB_PATH, timeout=30.0)
+        conn_obj = aiosqlite.connect(DB_PATH, timeout=30.0)
+        # Mark background worker thread as daemon so short-lived asyncio.run() loops
+        # (e.g., in tests or CLI scripts) never hang Python's threading shutdown.
+        if hasattr(conn_obj, "_thread") and not conn_obj._thread.is_alive():
+            conn_obj._thread.daemon = True
+        conn = await conn_obj
+        _open_aiosqlite_conns.add(conn)
         conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA foreign_keys=ON")
         await conn.execute("PRAGMA journal_mode=WAL")
         await conn.execute("PRAGMA synchronous=NORMAL")
         await conn.execute("PRAGMA busy_timeout=30000")
@@ -198,16 +354,66 @@ async def close_db_connection() -> None:
             pass
 
 
-async def save_chat_message(session_id: str, sender: str, content: str, citations_json: str = "[]"):
+async def get_session_owner(session_id: str) -> Tuple[bool, Optional[str]]:
+    """Returns (exists, user_id) for the given session_id."""
+    db, lock = await get_db_connection()
+    async with lock:
+        async with db.execute(
+            "SELECT user_id FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row is None:
+                return False, None
+            return True, row["user_id"]
+
+
+async def ensure_owned_session(session_id: str, user_id: str, title: Optional[str] = None) -> None:
+    """Create session if absent, or verify existing session belongs to user_id."""
+    db, lock = await get_db_connection()
+    async with lock:
+        async with db.execute(
+            "SELECT user_id FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is not None:
+            if row["user_id"] != user_id:
+                raise PermissionError("Session does not belong to the current user.")
+            return
+        await db.execute(
+            "INSERT INTO sessions (session_id, title, user_id) VALUES (?, ?, ?)",
+            (session_id, title or f"Session {session_id[:8]}", user_id),
+        )
+        await db.commit()
+
+
+async def save_chat_message(
+    session_id: str,
+    sender: str,
+    content: str,
+    citations_json: str = "[]",
+    user_id: Optional[str] = None,
+):
     t0 = time.perf_counter()
     for attempt in range(5):
         try:
             db, lock = await get_db_connection()
             async with lock:
-                await db.execute(
-                    "INSERT OR IGNORE INTO sessions (session_id, title) VALUES (?, ?)",
-                    (session_id, f"Session {session_id[:8]}"),
-                )
+                async with db.execute(
+                    "SELECT user_id FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ) as cursor:
+                    existing = await cursor.fetchone()
+
+                if existing is not None:
+                    if user_id is not None and existing["user_id"] != user_id:
+                        raise PermissionError("Session does not belong to the current user.")
+                else:
+                    await db.execute(
+                        "INSERT INTO sessions (session_id, title, user_id) VALUES (?, ?, ?)",
+                        (session_id, f"Session {session_id[:8]}", user_id),
+                    )
                 await db.execute(
                     "INSERT INTO chat_history (session_id, sender, content, citations_json) VALUES (?, ?, ?, ?)",
                     (session_id, sender, content, citations_json),
@@ -222,25 +428,74 @@ async def save_chat_message(session_id: str, sender: str, content: str, citation
     logger.info(f"[PERF][db_write] save_chat_message(sender={sender}) took {(time.perf_counter() - t0)*1000:.2f}ms")
 
 
-async def get_chat_history(session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+async def get_chat_history(
+    session_id: str,
+    limit: int = 50,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     t0 = time.perf_counter()
     db, lock = await get_db_connection()
     async with lock:
-        async with db.execute(
-            "SELECT sender, content, citations_json, timestamp FROM chat_history WHERE session_id = ? ORDER BY id ASC LIMIT ?",
-            (session_id, limit),
-        ) as cursor:
-            rows = await cursor.fetchall()
+        if user_id is not None:
+            async with db.execute(
+                """
+                SELECT ch.sender, ch.content, ch.citations_json, ch.timestamp
+                FROM chat_history ch
+                INNER JOIN sessions s ON s.session_id = ch.session_id
+                WHERE ch.session_id = ? AND s.user_id = ?
+                ORDER BY ch.id ASC
+                LIMIT ?
+                """,
+                (session_id, user_id, limit),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        else:
+            async with db.execute(
+                "SELECT sender, content, citations_json, timestamp FROM chat_history WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+                (session_id, limit),
+            ) as cursor:
+                rows = await cursor.fetchall()
     logger.info(f"[PERF][db_read] get_chat_history(rows={len(rows)}) took {(time.perf_counter() - t0)*1000:.2f}ms")
     return [dict(row) for row in rows]
 
 
-async def record_document(filename: str, chunk_count: int, status: str = "indexed", is_approved: int = 1):
+async def record_document(
+    filename: str,
+    chunk_count: int,
+    status: str = "indexed",
+    is_approved: Optional[int] = None,
+    visibility: Optional[str] = None,
+    visibility_sync_status: Optional[str] = None,
+):
+    """Upsert authoritative document metadata without resetting existing approval or visibility."""
     db, lock = await get_db_connection()
+    insert_approved = 1 if is_approved is None else int(is_approved)
+    insert_vis = visibility if visibility in ("public", "admin_only", "quarantined") else "admin_only"
+    insert_sync = visibility_sync_status or "synced"
     async with lock:
         await db.execute(
-            "INSERT OR REPLACE INTO uploaded_documents (filename, chunk_count, status, is_approved) VALUES (?, ?, ?, ?)",
-            (filename, chunk_count, status, is_approved),
+            """
+            INSERT INTO uploaded_documents (
+                filename, chunk_count, status, is_approved, visibility, visibility_sync_status
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(filename) DO UPDATE SET
+                chunk_count = excluded.chunk_count,
+                status = excluded.status,
+                is_approved = COALESCE(?, uploaded_documents.is_approved),
+                visibility = COALESCE(?, uploaded_documents.visibility),
+                visibility_sync_status = COALESCE(?, uploaded_documents.visibility_sync_status)
+            """,
+            (
+                filename,
+                chunk_count,
+                status,
+                insert_approved,
+                insert_vis,
+                insert_sync,
+                int(is_approved) if is_approved is not None else None,
+                visibility if visibility in ("public", "admin_only", "quarantined") else None,
+                visibility_sync_status,
+            ),
         )
         await db.commit()
 
@@ -271,72 +526,249 @@ async def set_document_approval(identifier: str, is_approved: bool) -> bool:
         return cursor.rowcount > 0
 
 
+async def set_document_visibility(
+    identifier: str,
+    visibility: str,
+    sync_status: str = "synced",
+) -> Optional[Dict[str, Any]]:
+    """Update authoritative document visibility and sync status by id or filename."""
+    if visibility not in ("public", "admin_only", "quarantined"):
+        raise ValueError("Invalid visibility value.")
+    db, lock = await get_db_connection()
+    async with lock:
+        if str(identifier).isdigit():
+            await db.execute(
+                "UPDATE uploaded_documents SET visibility = ?, visibility_sync_status = ? WHERE id = ?",
+                (visibility, sync_status, int(identifier)),
+            )
+            where_col, where_val = "id", int(identifier)
+        else:
+            await db.execute(
+                "UPDATE uploaded_documents SET visibility = ?, visibility_sync_status = ? WHERE filename = ?",
+                (visibility, sync_status, str(identifier)),
+            )
+            where_col, where_val = "filename", str(identifier)
+        await db.commit()
+        async with db.execute(
+            f"SELECT id, filename, chunk_count, status, uploaded_at, is_approved, visibility, visibility_sync_status FROM uploaded_documents WHERE {where_col} = ?",
+            (where_val,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def set_document_visibility_sync_status(identifier: str, sync_status: str) -> bool:
+    db, lock = await get_db_connection()
+    async with lock:
+        if str(identifier).isdigit():
+            cursor = await db.execute(
+                "UPDATE uploaded_documents SET visibility_sync_status = ? WHERE id = ?",
+                (sync_status, int(identifier)),
+            )
+        else:
+            cursor = await db.execute(
+                "UPDATE uploaded_documents SET visibility_sync_status = ? WHERE filename = ?",
+                (sync_status, str(identifier)),
+            )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
 async def get_document(identifier: str) -> Optional[Dict[str, Any]]:
     db, lock = await get_db_connection()
     async with lock:
         if str(identifier).isdigit():
             async with db.execute(
-                "SELECT id, filename, chunk_count, status, uploaded_at, is_approved FROM uploaded_documents WHERE id = ?",
+                "SELECT id, filename, chunk_count, status, uploaded_at, is_approved, visibility, visibility_sync_status FROM uploaded_documents WHERE id = ?",
                 (int(identifier),),
             ) as cursor:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
         else:
             async with db.execute(
-                "SELECT id, filename, chunk_count, status, uploaded_at, is_approved FROM uploaded_documents WHERE filename = ?",
+                "SELECT id, filename, chunk_count, status, uploaded_at, is_approved, visibility, visibility_sync_status FROM uploaded_documents WHERE filename = ?",
                 (str(identifier),),
             ) as cursor:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
 
 
-async def list_documents(approved_only: bool = False) -> List[Dict[str, Any]]:
-    db, lock = await get_db_connection()
-    async with lock:
-        if approved_only:
-            query = "SELECT id, filename, chunk_count, status, uploaded_at, is_approved FROM uploaded_documents WHERE is_approved = 1 ORDER BY id DESC"
-        else:
-            query = "SELECT id, filename, chunk_count, status, uploaded_at, is_approved FROM uploaded_documents ORDER BY id DESC"
-        async with db.execute(query) as cursor:
-            rows = await cursor.fetchall()
-            return [dict(row) for row in rows]
-
-
-async def list_sessions() -> List[Dict[str, Any]]:
+async def get_documents_auth_map(filenames: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Batch-fetch authoritative approval and visibility metadata for post-retrieval enforcement."""
+    clean = sorted({str(f).strip() for f in filenames if f and str(f).strip()})
+    if not clean:
+        return {}
+    placeholders = ",".join("?" for _ in clean)
     db, lock = await get_db_connection()
     async with lock:
         async with db.execute(
-            "SELECT session_id, created_at, title FROM sessions ORDER BY created_at DESC"
+            f"SELECT filename, is_approved, visibility, visibility_sync_status FROM uploaded_documents WHERE filename IN ({placeholders})",
+            tuple(clean),
         ) as cursor:
+            rows = await cursor.fetchall()
+            return {row["filename"]: dict(row) for row in rows}
+
+
+async def list_documents(
+    approved_only: bool = False,
+    allowed_visibilities: Optional[Tuple[str, ...]] = None,
+) -> List[Dict[str, Any]]:
+    db, lock = await get_db_connection()
+    clauses = []
+    params: List[Any] = []
+    if approved_only:
+        clauses.append("is_approved = 1")
+    if allowed_visibilities is not None:
+        clean_vis = [v for v in allowed_visibilities if v in ("public", "admin_only")]
+        if not clean_vis:
+            return []
+        placeholders = ",".join("?" for _ in clean_vis)
+        clauses.append(f"visibility IN ({placeholders})")
+        params.extend(clean_vis)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    query = (
+        "SELECT id, filename, chunk_count, status, uploaded_at, is_approved, visibility, visibility_sync_status "
+        f"FROM uploaded_documents {where_sql} ORDER BY id DESC"
+    )
+    async with lock:
+        async with db.execute(query, tuple(params)) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
 
-async def rename_session(session_id: str, title: str) -> bool:
-    """Renames an existing session."""
+async def get_migration_quarantine_report() -> Dict[str, Any]:
+    """Return classification & sync summary for legacy quarantined or unsynced documents."""
+    docs = await list_documents(approved_only=False)
+    quarantined = [d for d in docs if d.get("visibility") == "quarantined"]
+    reconcile_needed = [d for d in docs if d.get("visibility_sync_status") != "synced"]
+    return {
+        "total_documents": len(docs),
+        "quarantined_count": len(quarantined),
+        "reconcile_needed_count": len(reconcile_needed),
+        "quarantined_documents": quarantined,
+        "reconcile_needed_documents": reconcile_needed,
+    }
+
+
+async def list_sessions(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     db, lock = await get_db_connection()
     async with lock:
-        cursor = await db.execute(
-            "UPDATE sessions SET title = ? WHERE session_id = ?",
-            (title.strip(), session_id),
-        )
+        if user_id is not None:
+            query = "SELECT session_id, created_at, title FROM sessions WHERE user_id = ? ORDER BY created_at DESC"
+            params: Tuple[Any, ...] = (user_id,)
+        else:
+            query = "SELECT session_id, created_at, title FROM sessions ORDER BY created_at DESC"
+            params = ()
+        async with db.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+
+async def rename_session(session_id: str, title: str, user_id: Optional[str] = None) -> bool:
+    """Renames an existing session, scoped to user_id when supplied."""
+    db, lock = await get_db_connection()
+    async with lock:
+        if user_id is not None:
+            cursor = await db.execute(
+                "UPDATE sessions SET title = ? WHERE session_id = ? AND user_id = ?",
+                (title.strip(), session_id, user_id),
+            )
+        else:
+            cursor = await db.execute(
+                "UPDATE sessions SET title = ? WHERE session_id = ?",
+                (title.strip(), session_id),
+            )
         await db.commit()
         return cursor.rowcount > 0
 
 
-async def delete_session(session_id: str) -> bool:
-    """Deletes a session and its associated chat history."""
+async def delete_session(session_id: str, user_id: Optional[str] = None) -> bool:
+    """Deletes a session and its associated chat history, scoped to user_id when supplied."""
     db, lock = await get_db_connection()
     async with lock:
-        await db.execute("DELETE FROM chat_history WHERE session_id = ?", (session_id,))
-        cursor = await db.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        if user_id is not None:
+            await db.execute(
+                "DELETE FROM chat_history WHERE session_id IN (SELECT session_id FROM sessions WHERE session_id = ? AND user_id = ?)",
+                (session_id, user_id),
+            )
+            cursor = await db.execute(
+                "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
+                (session_id, user_id),
+            )
+        else:
+            await db.execute("DELETE FROM chat_history WHERE session_id = ?", (session_id,))
+            cursor = await db.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
         await db.commit()
         return cursor.rowcount > 0
+
+
+async def delete_user_conversations(user_id: str) -> int:
+    """Atomically delete all user-owned chat history and sessions while preserving usage metrics."""
+    if not user_id:
+        return 0
+    db, lock = await get_db_connection()
+    async with lock:
+        try:
+            await db.execute(
+                "DELETE FROM chat_history WHERE session_id IN (SELECT session_id FROM sessions WHERE user_id = ?)",
+                (user_id,),
+            )
+            cursor = await db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            await db.commit()
+            return int(cursor.rowcount or 0)
+        except Exception:
+            await db.rollback()
+            raise
 
 
 # ==========================================
 # API USAGE & COST PERSISTENCE AND ANALYTICS
 # ==========================================
+
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _range_cutoff_iso(range_filter: Optional[str]) -> Optional[str]:
+    now = datetime.now(timezone.utc)
+    if range_filter == "24h":
+        return (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if range_filter == "7d":
+        return (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if range_filter == "30d":
+        return (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return None
+
+
+def _build_analytics_where(
+    range_filter: Optional[str] = None,
+    capability: Optional[str] = None,
+    channel: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Tuple[str, List[Any]]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    cutoff = _range_cutoff_iso(range_filter)
+    if cutoff:
+        clauses.append("timestamp >= ?")
+        params.append(cutoff)
+    if capability and capability.strip().lower() not in ("", "all"):
+        cap_val = capability.strip().lower()
+        clauses.append("COALESCE(capability, service_type) = ?")
+        params.append(cap_val)
+    if channel and channel.strip().lower() not in ("", "all"):
+        clauses.append("channel = ?")
+        params.append(channel.strip().lower())
+    if user_id and user_id.strip().lower() not in ("", "all"):
+        uid_val = user_id.strip()
+        if uid_val == "__unattributed__":
+            clauses.append("(user_id IS NULL OR user_id = '')")
+        else:
+            clauses.append("user_id = ?")
+            params.append(uid_val)
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where_sql, params
+
 
 async def record_api_usage(
     request_id: str,
@@ -352,17 +784,88 @@ async def record_api_usage(
     audio_duration_seconds: float = 0.0,
     character_count: int = 0,
     cost_usd: float = 0.0,
-    pricing_version: str = "2026-03-v1",
+    pricing_version: str = "2026-04-v2",
     is_estimated: bool = False,
     status: str = "success",
     error_message: Optional[str] = None,
-    metadata_json: Optional[str] = None,
+    metadata_json: Optional[Any] = None,
+    user_id: Optional[str] = None,
+    *,
+    session_id: Optional[str] = None,
+    channel: Optional[str] = None,
+    capability: Optional[str] = None,
+    operation: Optional[str] = None,
+    thinking_tokens: int = 0,
+    billable_units: Optional[float] = None,
+    unit_type: Optional[str] = None,
+    pricing_status: Optional[str] = None,
+    usage_source: Optional[str] = None,
+    latency_ms: float = 0.0,
+    timestamp_iso: Optional[str] = None,
 ) -> int:
     """Records a single provider request/response telemetry item into api_usage_records."""
     try:
+        from app.core.pricing import normalize_provider_name
+
         t0 = time.perf_counter()
-        if provider == "google-gemini":
-            provider = "gemini"
+        norm_provider = normalize_provider_name(provider)
+        eff_capability = (capability or service_type or "llm").strip().lower()
+        eff_session_id = session_id or conversation_id or None
+        eff_convo_id = conversation_id or session_id or ""
+        eff_channel = (channel or "").strip().lower() or (
+            "voice_live"
+            if eff_capability == "live_model"
+            else "voice_modular"
+            if eff_capability in ("stt", "tts")
+            else "ingestion"
+            if eff_capability in ("embedding", "rerank")
+            else "text"
+        )
+        eff_operation = (operation or "").strip().lower() or (
+            "stt_transcribe"
+            if eff_capability == "stt"
+            else "tts_synthesize"
+            if eff_capability == "tts"
+            else "live_audio_turn"
+            if eff_capability == "live_model"
+            else "kb_embed_query"
+            if eff_capability == "embedding"
+            else "rerank"
+            if eff_capability == "rerank"
+            else "rag_synthesis"
+        )
+        eff_usage_source = usage_source or ("estimated" if is_estimated else "provider_exact")
+        eff_pricing_status = pricing_status or (
+            "local_free"
+            if norm_provider == "local"
+            else "unpriced"
+            if (float(cost_usd or 0.0) == 0.0 and status == "success" and norm_provider != "local")
+            else ("estimated" if is_estimated else "exact")
+        )
+        eff_unit_type = unit_type or (
+            "audio_seconds"
+            if eff_capability == "stt" and audio_duration_seconds > 0 and audio_input_tokens == 0
+            else "characters"
+            if eff_capability == "tts" and character_count > 0 and audio_output_tokens == 0
+            else "tokens"
+        )
+        if billable_units is None:
+            if eff_unit_type == "audio_seconds":
+                eff_billable_units = float(audio_duration_seconds or 0.0)
+            elif eff_unit_type == "characters":
+                eff_billable_units = float(character_count or 0)
+            else:
+                eff_billable_units = float(
+                    int(input_tokens or 0)
+                    + int(output_tokens or 0)
+                    + int(thinking_tokens or 0)
+                    + int(audio_input_tokens or 0)
+                    + int(audio_output_tokens or 0)
+                )
+        else:
+            eff_billable_units = float(billable_units)
+
+        eff_ts = timestamp_iso or _utc_iso_now()
         meta_str = metadata_json if metadata_json is not None else "{}"
         if not isinstance(meta_str, str):
             try:
@@ -375,27 +878,31 @@ async def record_api_usage(
             try:
                 db, lock = await get_db_connection()
                 async with lock:
-                    if conversation_id:
+                    # Only auto-create sessions for real user conversations (not ingestion/system telemetry)
+                    if eff_convo_id and eff_channel not in ("ingestion", "system"):
                         await db.execute(
-                            "INSERT OR IGNORE INTO sessions (session_id, title) VALUES (?, ?)",
-                            (conversation_id, f"Session {conversation_id[:8]}"),
+                            "INSERT OR IGNORE INTO sessions (session_id, title, user_id) VALUES (?, ?, ?)",
+                            (eff_convo_id, f"Session {eff_convo_id[:8]}", user_id),
                         )
                     cursor = await db.execute(
                         """
                         INSERT INTO api_usage_records (
-                            request_id, conversation_id, service_type, provider, model_id,
-                            input_tokens, output_tokens, cached_tokens, audio_input_tokens,
-                            audio_output_tokens, audio_duration_seconds, character_count,
-                            cost_usd, pricing_version, is_estimated, status, error_message, metadata_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            request_id, conversation_id, session_id, service_type, channel, capability, operation,
+                            provider, model_id, timestamp,
+                            input_tokens, output_tokens, cached_tokens, thinking_tokens,
+                            audio_input_tokens, audio_output_tokens, audio_duration_seconds, character_count,
+                            billable_units, unit_type, cost_usd, pricing_version, pricing_status, usage_source,
+                            is_estimated, latency_ms, status, error_message, metadata_json, user_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            request_id, conversation_id, service_type, provider, model_id,
-                            input_tokens, output_tokens, cached_tokens, audio_input_tokens,
-                            audio_output_tokens, audio_duration_seconds, character_count,
-                            cost_usd, pricing_version, 1 if is_estimated else 0, status,
-                            error_message, meta_str
-                        )
+                            request_id, eff_convo_id, eff_session_id, service_type, eff_channel, eff_capability, eff_operation,
+                            norm_provider, model_id, eff_ts,
+                            int(input_tokens or 0), int(output_tokens or 0), int(cached_tokens or 0), int(thinking_tokens or 0),
+                            int(audio_input_tokens or 0), int(audio_output_tokens or 0), float(audio_duration_seconds or 0.0), int(character_count or 0),
+                            eff_billable_units, eff_unit_type, float(cost_usd or 0.0), pricing_version, eff_pricing_status, eff_usage_source,
+                            1 if is_estimated else 0, round(float(latency_ms or 0.0), 2), status, error_message, meta_str, user_id,
+                        ),
                     )
                     await db.commit()
                     record_id = cursor.lastrowid or 0
@@ -406,8 +913,8 @@ async def record_api_usage(
                     continue
                 raise
         logger.info(
-            f"[PERF][telemetry_write] Recorded {service_type} usage ({provider}/{model_id}): "
-            f"cost=${cost_usd:.6f} took {(time.perf_counter() - t0)*1000:.2f}ms"
+            f"[PERF][telemetry_write] Recorded {eff_capability}/{eff_operation} ({norm_provider}/{model_id}, {eff_pricing_status}): "
+            f"cost=${float(cost_usd or 0.0):.6f} took {(time.perf_counter() - t0)*1000:.2f}ms"
         )
         return record_id
     except Exception as e:
@@ -415,79 +922,290 @@ async def record_api_usage(
         return 0
 
 
-async def get_analytics_overview(range_filter: Optional[str] = None) -> Dict[str, Any]:
-    """Computes global usage & cost metrics across all conversations and providers,
-    optionally filtering by range ('24h', '7d', '30d', 'all').
-    """
-    where_clause = ""
-    if range_filter == "24h":
-        where_clause = "WHERE timestamp >= datetime('now', '-24 hours')"
-    elif range_filter == "7d":
-        where_clause = "WHERE timestamp >= datetime('now', '-7 days')"
-    elif range_filter == "30d":
-        where_clause = "WHERE timestamp >= datetime('now', '-30 days')"
+async def record_usage_event(
+    *,
+    request_id: str,
+    session_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    channel: str,
+    capability: str,
+    operation: str,
+    provider: str,
+    model_id: str,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cached_tokens: int = 0,
+    thinking_tokens: int = 0,
+    audio_input_tokens: int = 0,
+    audio_output_tokens: int = 0,
+    audio_duration_seconds: float = 0.0,
+    character_count: int = 0,
+    requests_count: int = 1,
+    provider_cost_usd: Optional[float] = None,
+    usage_source: str = "provider_exact",
+    latency_ms: float = 0.0,
+    status: str = "success",
+    error_message: Optional[str] = None,
+    metadata_json: Optional[Any] = None,
+) -> int:
+    """Computes modality-aware cost via centralized pricing engine and writes telemetry row."""
+    from app.core.pricing import ACTIVE_PRICING_VERSION, calculate_cost_detailed, normalize_provider_name
+
+    norm_prov = normalize_provider_name(provider)
+    eff_cap = (capability or "llm").strip().lower()
+    legacy_service_type = "llm" if eff_cap == "live_model" else eff_cap
+
+    if status == "success" or status == "dropped":
+        pricing_res = calculate_cost_detailed(
+            model_id=model_id,
+            service_type=eff_cap,
+            provider=norm_prov,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            thinking_tokens=thinking_tokens,
+            audio_input_tokens=audio_input_tokens,
+            audio_output_tokens=audio_output_tokens,
+            audio_duration_seconds=audio_duration_seconds,
+            character_count=character_count,
+            requests_count=requests_count,
+            provider_cost_usd=provider_cost_usd,
+            usage_source=usage_source,
+            pricing_version=ACTIVE_PRICING_VERSION,
+        )
+    else:
+        pricing_res = {
+            "cost_usd": 0.0,
+            "is_estimated": False,
+            "pricing_status": "local_free" if norm_prov == "local" else "exact",
+            "billable_units": float(max(1, int(requests_count or 1))),
+            "unit_type": "requests",
+        }
+
+    return await record_api_usage(
+        request_id=request_id,
+        conversation_id=conversation_id or session_id or "",
+        session_id=session_id or conversation_id,
+        service_type=legacy_service_type,
+        channel=channel,
+        capability=eff_cap,
+        operation=operation,
+        provider=norm_prov,
+        model_id=model_id,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
+        thinking_tokens=thinking_tokens,
+        audio_input_tokens=audio_input_tokens,
+        audio_output_tokens=audio_output_tokens,
+        audio_duration_seconds=audio_duration_seconds,
+        character_count=character_count,
+        billable_units=pricing_res["billable_units"],
+        unit_type=pricing_res["unit_type"],
+        cost_usd=pricing_res["cost_usd"],
+        pricing_version=ACTIVE_PRICING_VERSION,
+        pricing_status=pricing_res["pricing_status"],
+        usage_source=usage_source,
+        is_estimated=pricing_res["is_estimated"],
+        latency_ms=latency_ms,
+        status=status,
+        error_message=error_message,
+        metadata_json=metadata_json,
+        user_id=user_id,
+    )
+
+
+def _on_telemetry_task_done(task: asyncio.Task) -> None:
+    _BACKGROUND_TELEMETRY_TASKS.discard(task)
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(f"[Telemetry] Background usage task failed: {exc}")
+    except Exception as cb_err:
+        logger.warning(f"[Telemetry] Done callback inspection failed: {cb_err}")
+
+
+def record_usage_background(**kwargs: Any) -> Optional[asyncio.Task]:
+    """Schedules record_usage_event without blocking caller, holding a strong task reference."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        logger.warning("[Telemetry] No active event loop for background telemetry write.")
+        return None
+    task = loop.create_task(record_usage_event(**kwargs))
+    _BACKGROUND_TELEMETRY_TASKS.add(task)
+    task.add_done_callback(_on_telemetry_task_done)
+    return task
+
+
+async def get_analytics_overview(
+    range_filter: Optional[str] = None,
+    capability: Optional[str] = None,
+    channel: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Computes global usage & cost metrics across all modalities, providers, operations, and users."""
+    where_clause, params = _build_analytics_where(range_filter, capability, channel, user_id)
 
     db, lock = await get_db_connection()
     async with lock:
-        # 1. Totals
-        async with db.execute(f"""
+        # 1. Totals & modality spend
+        async with db.execute(
+            f"""
             SELECT 
                 COUNT(*) as total_requests,
                 SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) as failed_requests,
                 ROUND(COALESCE(SUM(cost_usd), 0.0), 6) as total_cost_usd,
-                ROUND(COALESCE(SUM(CASE WHEN service_type = 'stt' THEN cost_usd ELSE 0.0 END), 0.0), 6) as stt_cost_usd,
-                ROUND(COALESCE(SUM(CASE WHEN service_type = 'llm' THEN cost_usd ELSE 0.0 END), 0.0), 6) as llm_cost_usd,
-                ROUND(COALESCE(SUM(CASE WHEN service_type = 'tts' THEN cost_usd ELSE 0.0 END), 0.0), 6) as tts_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'stt' THEN cost_usd ELSE 0.0 END), 0.0), 6) as stt_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'llm' THEN cost_usd ELSE 0.0 END), 0.0), 6) as llm_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'live_model' THEN cost_usd ELSE 0.0 END), 0.0), 6) as live_model_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'tts' THEN cost_usd ELSE 0.0 END), 0.0), 6) as tts_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'embedding' THEN cost_usd ELSE 0.0 END), 0.0), 6) as embedding_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'rerank' THEN cost_usd ELSE 0.0 END), 0.0), 6) as rerank_cost_usd,
                 COALESCE(SUM(input_tokens), 0) as total_input_tokens,
                 COALESCE(SUM(output_tokens), 0) as total_output_tokens,
                 COALESCE(SUM(cached_tokens), 0) as total_cached_tokens,
+                COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0) as total_thinking_tokens,
                 COALESCE(SUM(audio_input_tokens), 0) as total_audio_input_tokens,
                 COALESCE(SUM(audio_output_tokens), 0) as total_audio_output_tokens,
                 ROUND(COALESCE(SUM(audio_duration_seconds), 0.0), 2) as total_audio_duration_seconds,
-                COUNT(DISTINCT conversation_id) as total_conversations
+                COALESCE(SUM(character_count), 0) as total_characters,
+                SUM(CASE WHEN pricing_status = 'unpriced' THEN 1 ELSE 0 END) as unpriced_request_count,
+                SUM(CASE WHEN pricing_status = 'local_free' THEN 1 ELSE 0 END) as local_free_requests,
+                COALESCE(SUM(CASE WHEN pricing_status = 'local_free' THEN (input_tokens + output_tokens + COALESCE(thinking_tokens, 0)) ELSE 0 END), 0) as local_free_tokens,
+                COUNT(DISTINCT NULLIF(COALESCE(session_id, conversation_id), '')) as total_conversations
             FROM api_usage_records
             {where_clause}
-        """) as cursor:
+            """,
+            params,
+        ) as cursor:
             summary = dict(await cursor.fetchone() or {})
 
-        # 2. Token counts per model
-        async with db.execute(f"""
+        tot_cost = float(summary.get("total_cost_usd", 0.0) or 0.0)
+
+        # 2. Unpriced cloud models list
+        unpriced_where = (
+            (where_clause + " AND pricing_status = 'unpriced'")
+            if where_clause
+            else "WHERE pricing_status = 'unpriced'"
+        )
+        async with db.execute(
+            f"""
+            SELECT DISTINCT provider || '/' || model_id as model_key
+            FROM api_usage_records
+            {unpriced_where}
+            ORDER BY model_key ASC
+            """,
+            params,
+        ) as cursor:
+            unpriced_models = [r[0] for r in await cursor.fetchall() if r and r[0]]
+
+        # 3. Model & Capability breakdown
+        async with db.execute(
+            f"""
             SELECT 
-                model_id,
-                provider,
+                COALESCE(capability, service_type) as capability,
                 service_type,
-                SUM(input_tokens) as input_tokens,
-                SUM(output_tokens) as output_tokens,
-                SUM(audio_input_tokens) as audio_input_tokens,
-                SUM(audio_output_tokens) as audio_output_tokens,
-                ROUND(SUM(cost_usd), 6) as cost_usd,
+                provider,
+                model_id,
+                COALESCE(pricing_status, 'estimated') as pricing_status,
+                COALESCE(unit_type, 'tokens') as unit_type,
+                COALESCE(SUM(input_tokens), 0) as input_tokens,
+                COALESCE(SUM(output_tokens), 0) as output_tokens,
+                COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+                COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0) as thinking_tokens,
+                COALESCE(SUM(audio_input_tokens), 0) as audio_input_tokens,
+                COALESCE(SUM(audio_output_tokens), 0) as audio_output_tokens,
+                ROUND(COALESCE(SUM(audio_duration_seconds), 0.0), 2) as audio_duration_seconds,
+                COALESCE(SUM(character_count), 0) as character_count,
+                ROUND(COALESCE(SUM(COALESCE(billable_units, 0.0)), 0.0), 2) as billable_units,
+                ROUND(COALESCE(SUM(cost_usd), 0.0), 6) as cost_usd,
                 COUNT(*) as request_count
             FROM api_usage_records
             {where_clause}
-            GROUP BY model_id, provider, service_type
-            ORDER BY cost_usd DESC
-        """) as cursor:
-            model_breakdown = [dict(r) for r in await cursor.fetchall()]
+            GROUP BY COALESCE(capability, service_type), service_type, provider, model_id, COALESCE(pricing_status, 'estimated'), COALESCE(unit_type, 'tokens')
+            ORDER BY cost_usd DESC, request_count DESC
+            """,
+            params,
+        ) as cursor:
+            model_breakdown = []
+            for row in await cursor.fetchall():
+                d = dict(row)
+                c_usd = float(d.get("cost_usd") or 0.0)
+                d["pct_of_total_spend"] = round((c_usd / tot_cost) * 100.0, 2) if tot_cost > 0 else 0.0
+                model_breakdown.append(d)
 
-        # 3. Daily time-series aggregation for trend charts
-        ts_where = where_clause or "WHERE timestamp >= datetime('now', '-30 days')"
-        async with db.execute(f"""
+        # 4. Operation / Feature breakdown
+        async with db.execute(
+            f"""
             SELECT 
-                DATE(timestamp) as date,
+                COALESCE(operation, service_type) as operation,
+                COALESCE(capability, service_type) as capability,
+                COALESCE(channel, 'text') as channel,
+                COUNT(*) as request_count,
+                COALESCE(SUM(input_tokens), 0) as input_tokens,
+                COALESCE(SUM(output_tokens), 0) as output_tokens,
+                COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0) as thinking_tokens,
+                COALESCE(SUM(audio_input_tokens + audio_output_tokens), 0) as audio_tokens,
+                ROUND(COALESCE(SUM(audio_duration_seconds), 0.0), 2) as audio_duration_seconds,
+                COALESCE(SUM(character_count), 0) as character_count,
+                ROUND(COALESCE(SUM(cost_usd), 0.0), 6) as cost_usd
+            FROM api_usage_records
+            {where_clause}
+            GROUP BY COALESCE(operation, service_type), COALESCE(capability, service_type), COALESCE(channel, 'text')
+            ORDER BY cost_usd DESC, request_count DESC
+            """,
+            params,
+        ) as cursor:
+            operation_breakdown = [dict(r) for r in await cursor.fetchall()]
+
+        # 5. User spend breakdown
+        async with db.execute(
+            f"""
+            SELECT 
+                COALESCE(NULLIF(user_id, ''), '__unattributed__') as user_id,
+                COUNT(*) as request_count,
+                COALESCE(SUM(input_tokens + output_tokens + COALESCE(thinking_tokens, 0) + audio_input_tokens + audio_output_tokens), 0) as total_tokens,
+                ROUND(COALESCE(SUM(cost_usd), 0.0), 6) as cost_usd
+            FROM api_usage_records
+            {where_clause}
+            GROUP BY COALESCE(NULLIF(user_id, ''), '__unattributed__')
+            ORDER BY cost_usd DESC, request_count DESC
+            """,
+            params,
+        ) as cursor:
+            user_breakdown = [dict(r) for r in await cursor.fetchall()]
+
+        # 6. Daily time-series (uses timestamp index cleanly)
+        if where_clause:
+            ts_where = where_clause
+            ts_params = params
+        else:
+            ts_where = "WHERE timestamp >= ?"
+            ts_params = [_range_cutoff_iso("30d")]
+        async with db.execute(
+            f"""
+            SELECT 
+                substr(timestamp, 1, 10) as date,
                 ROUND(COALESCE(SUM(cost_usd), 0.0), 6) as cost_usd,
                 COALESCE(SUM(input_tokens + output_tokens), 0) as total_tokens,
+                COALESCE(SUM(audio_input_tokens + audio_output_tokens), 0) as audio_tokens,
+                COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0) as thinking_tokens,
                 COUNT(*) as request_count
             FROM api_usage_records
             {ts_where}
-            GROUP BY DATE(timestamp)
+            GROUP BY substr(timestamp, 1, 10)
             ORDER BY date ASC
-        """) as cursor:
+            """,
+            ts_params,
+        ) as cursor:
             daily_timeseries = [dict(r) for r in await cursor.fetchall()]
 
-    # Derived metrics
     tot_convo = summary.get("total_conversations", 0) or 0
-    tot_cost = summary.get("total_cost_usd", 0.0) or 0.0
-    tot_audio_sec = summary.get("total_audio_duration_seconds", 0.0) or 0.0
+    tot_audio_sec = float(summary.get("total_audio_duration_seconds", 0.0) or 0.0)
     tot_audio_min = tot_audio_sec / 60.0 if tot_audio_sec > 0 else 0.0
 
     cost_per_convo = round(tot_cost / tot_convo, 6) if tot_convo > 0 else 0.0
@@ -495,35 +1213,76 @@ async def get_analytics_overview(range_filter: Optional[str] = None) -> Dict[str
 
     return {
         "total_cost_usd": tot_cost,
-        "stt_cost_usd": summary.get("stt_cost_usd", 0.0),
-        "llm_cost_usd": summary.get("llm_cost_usd", 0.0),
-        "tts_cost_usd": summary.get("tts_cost_usd", 0.0),
+        "stt_cost_usd": float(summary.get("stt_cost_usd", 0.0) or 0.0),
+        "llm_cost_usd": float(summary.get("llm_cost_usd", 0.0) or 0.0),
+        "live_model_cost_usd": float(summary.get("live_model_cost_usd", 0.0) or 0.0),
+        "tts_cost_usd": float(summary.get("tts_cost_usd", 0.0) or 0.0),
+        "embedding_cost_usd": float(summary.get("embedding_cost_usd", 0.0) or 0.0),
+        "rerank_cost_usd": float(summary.get("rerank_cost_usd", 0.0) or 0.0),
         "cost_per_conversation": cost_per_convo,
         "cost_per_minute": cost_per_minute,
         "total_conversations": tot_convo,
-        "total_requests": summary.get("total_requests", 0),
-        "failed_requests": summary.get("failed_requests", 0),
-        "total_input_tokens": summary.get("total_input_tokens", 0),
-        "total_output_tokens": summary.get("total_output_tokens", 0),
-        "total_cached_tokens": summary.get("total_cached_tokens", 0),
-        "total_audio_input_tokens": summary.get("total_audio_input_tokens", 0),
-        "total_audio_output_tokens": summary.get("total_audio_output_tokens", 0),
+        "total_requests": int(summary.get("total_requests", 0) or 0),
+        "failed_requests": int(summary.get("failed_requests", 0) or 0),
+        "unpriced_request_count": int(summary.get("unpriced_request_count", 0) or 0),
+        "unpriced_models": unpriced_models,
+        "local_free_requests": int(summary.get("local_free_requests", 0) or 0),
+        "local_free_tokens": int(summary.get("local_free_tokens", 0) or 0),
+        "total_input_tokens": int(summary.get("total_input_tokens", 0) or 0),
+        "total_output_tokens": int(summary.get("total_output_tokens", 0) or 0),
+        "total_cached_tokens": int(summary.get("total_cached_tokens", 0) or 0),
+        "total_thinking_tokens": int(summary.get("total_thinking_tokens", 0) or 0),
+        "total_audio_input_tokens": int(summary.get("total_audio_input_tokens", 0) or 0),
+        "total_audio_output_tokens": int(summary.get("total_audio_output_tokens", 0) or 0),
         "total_audio_duration_seconds": tot_audio_sec,
+        "total_characters": int(summary.get("total_characters", 0) or 0),
         "model_breakdown": model_breakdown,
+        "operation_breakdown": operation_breakdown,
+        "user_breakdown": user_breakdown,
         "daily_timeseries": daily_timeseries,
         "range_filter": range_filter or "all",
     }
 
 
-async def get_analytics_conversations(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
-    """Retrieves session-level cost and usage summaries."""
+async def get_analytics_conversations(
+    limit: int = 50,
+    offset: int = 0,
+    range_filter: Optional[str] = None,
+    capability: Optional[str] = None,
+    channel: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Retrieves session-level cost and usage summaries matching active filters."""
+    where_clause, params = _build_analytics_where(range_filter, capability, channel, user_id)
     db, lock = await get_db_connection()
     async with lock:
-        async with db.execute("""
-            SELECT * FROM v_session_usage_summary
+        async with db.execute(
+            f"""
+            SELECT 
+                COALESCE(session_id, conversation_id) as conversation_id,
+                COUNT(*) as total_requests,
+                SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) as failed_requests,
+                ROUND(COALESCE(SUM(cost_usd), 0.0), 6) as total_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'stt' THEN cost_usd ELSE 0.0 END), 0.0), 6) as stt_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'llm' THEN cost_usd ELSE 0.0 END), 0.0), 6) as llm_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'live_model' THEN cost_usd ELSE 0.0 END), 0.0), 6) as live_model_cost_usd,
+                ROUND(COALESCE(SUM(CASE WHEN COALESCE(capability, service_type) = 'tts' THEN cost_usd ELSE 0.0 END), 0.0), 6) as tts_cost_usd,
+                COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+                COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+                COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0) as total_thinking_tokens,
+                COALESCE(SUM(audio_input_tokens), 0) as total_audio_input_tokens,
+                COALESCE(SUM(audio_output_tokens), 0) as total_audio_output_tokens,
+                ROUND(COALESCE(SUM(audio_duration_seconds), 0.0), 2) as total_audio_duration_seconds,
+                MIN(timestamp) as first_activity,
+                MAX(timestamp) as last_activity
+            FROM api_usage_records
+            {where_clause}
+            GROUP BY COALESCE(session_id, conversation_id)
             ORDER BY last_activity DESC
             LIMIT ? OFFSET ?
-        """, (limit, offset)) as cursor:
+            """,
+            [*params, limit, offset],
+        ) as cursor:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
 
@@ -532,28 +1291,99 @@ async def get_conversation_usage(conversation_id: str) -> List[Dict[str, Any]]:
     """Retrieves the full chronological list of provider API calls for a conversation."""
     db, lock = await get_db_connection()
     async with lock:
-        async with db.execute("""
+        async with db.execute(
+            """
             SELECT 
-                id, request_id, conversation_id, service_type, provider, model_id,
-                timestamp, input_tokens, output_tokens, cached_tokens,
+                id, request_id, conversation_id, session_id, service_type, capability, channel, operation,
+                provider, model_id, timestamp, input_tokens, output_tokens, cached_tokens, thinking_tokens,
                 audio_input_tokens, audio_output_tokens, audio_duration_seconds,
-                character_count, cost_usd, pricing_version, is_estimated, status,
-                error_message, metadata_json
+                character_count, billable_units, unit_type, cost_usd, pricing_version, pricing_status,
+                usage_source, is_estimated, latency_ms, status, error_message, metadata_json, user_id
             FROM api_usage_records
-            WHERE conversation_id = ?
+            WHERE conversation_id = ? OR session_id = ?
             ORDER BY id ASC
-        """, (conversation_id,)) as cursor:
+            """,
+            (conversation_id, conversation_id),
+        ) as cursor:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
 
 
-async def get_provider_breakdown() -> List[Dict[str, Any]]:
-    """Retrieves aggregated metrics by provider, service type and model."""
+async def get_provider_breakdown(
+    range_filter: Optional[str] = None,
+    capability: Optional[str] = None,
+    channel: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Retrieves aggregated metrics by provider, capability, and model."""
+    where_clause, params = _build_analytics_where(range_filter, capability, channel, user_id)
     db, lock = await get_db_connection()
     async with lock:
-        async with db.execute("""
-            SELECT * FROM v_provider_breakdown
-            ORDER BY total_cost_usd DESC
-        """) as cursor:
+        async with db.execute(
+            f"""
+            SELECT 
+                provider,
+                COALESCE(capability, service_type) as capability,
+                service_type,
+                model_id,
+                COALESCE(pricing_status, 'estimated') as pricing_status,
+                COUNT(*) as total_requests,
+                SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) as failed_requests,
+                ROUND(COALESCE(SUM(cost_usd), 0.0), 6) as total_cost_usd,
+                COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+                COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+                COALESCE(SUM(COALESCE(thinking_tokens, 0)), 0) as total_thinking_tokens,
+                COALESCE(SUM(audio_input_tokens + audio_output_tokens), 0) as total_audio_tokens,
+                ROUND(COALESCE(SUM(audio_duration_seconds), 0.0), 2) as total_audio_duration_seconds
+            FROM api_usage_records
+            {where_clause}
+            GROUP BY provider, COALESCE(capability, service_type), service_type, model_id, COALESCE(pricing_status, 'estimated')
+            ORDER BY total_cost_usd DESC, total_requests DESC
+            """,
+            params,
+        ) as cursor:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
+
+
+async def get_usage_events(
+    range_filter: Optional[str] = None,
+    capability: Optional[str] = None,
+    channel: Optional[str] = None,
+    user_id: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    """Returns paginated granular usage events for the admin ledger and CSV export."""
+    where_clause, params = _build_analytics_where(range_filter, capability, channel, user_id)
+    db, lock = await get_db_connection()
+    async with lock:
+        async with db.execute(f"SELECT COUNT(*) FROM api_usage_records {where_clause}", params) as cur:
+            row = await cur.fetchone()
+            total = int(row[0] or 0) if row else 0
+        async with db.execute(
+            f"""
+            SELECT 
+                id, timestamp, request_id, COALESCE(session_id, conversation_id) as session_id,
+                user_id, channel, COALESCE(capability, service_type) as capability,
+                COALESCE(operation, service_type) as operation,
+                provider, model_id, input_tokens, output_tokens, cached_tokens,
+                COALESCE(thinking_tokens, 0) as thinking_tokens,
+                audio_input_tokens, audio_output_tokens,
+                ROUND(COALESCE(audio_duration_seconds, 0.0), 2) as audio_duration_seconds,
+                character_count, COALESCE(billable_units, 0.0) as billable_units,
+                COALESCE(unit_type, 'tokens') as unit_type,
+                ROUND(COALESCE(cost_usd, 0.0), 8) as cost_usd,
+                COALESCE(pricing_status, 'estimated') as pricing_status,
+                COALESCE(usage_source, 'estimated') as usage_source,
+                ROUND(COALESCE(latency_ms, 0.0), 2) as latency_ms,
+                status, error_message
+            FROM api_usage_records
+            {where_clause}
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ) as cur:
+            items = [dict(r) for r in await cur.fetchall()]
+    return {"total": total, "limit": limit, "offset": offset, "items": items}

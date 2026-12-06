@@ -4,16 +4,19 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 import re
 import uuid
-from fastapi import APIRouter, UploadFile, File, BackgroundTasks, HTTPException
+from fastapi import APIRouter, Depends, Form, UploadFile, File, BackgroundTasks, HTTPException
+from typing import Optional
+from app.auth.acl import bump_kb_acl_version, normalize_visibility
+from app.auth.dependencies import AuthenticatedUser, require_admin
 import pymupdf4llm
 from langchain_text_splitters import RecursiveCharacterTextSplitter, Language
 from qdrant_client.models import PointStruct, Filter, FieldCondition, MatchValue
 from app.core.qdrant_client import client as qdrant_client, COLLECTION_NAME, init_qdrant, get_embeddings, ingest_documents
-from app.core.database import record_document, list_documents, delete_document
+from app.core.database import record_document, list_documents, delete_document, set_telemetry_context, reset_telemetry_context
 from app.config import settings
 
-router = APIRouter(prefix="/api", tags=["upload"])
-UPLOAD_DIR = os.path.abspath("./data/knowledge_base")
+router = APIRouter(prefix="/api", tags=["upload"], dependencies=[Depends(require_admin)])
+UPLOAD_DIR = os.path.abspath(os.environ.get("VOICERAG_UPLOAD_DIR") or "./data/knowledge_base")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 def chunk_text(text: str, chunk_size: int = 1800, overlap: int = 350) -> list[str]:
@@ -83,8 +86,18 @@ def chunk_text(text: str, chunk_size: int = 1800, overlap: int = 350) -> list[st
                 
     return result_chunks
 
-async def process_document_background(file_path: str, filename: str):
+async def process_document_background(
+    file_path: str,
+    filename: str,
+    visibility: str = "admin_only",
+    user_id: Optional[str] = None,
+):
     """Background task handler: extracts markdown text, generates dense + sparse vectors, and upserts to Qdrant."""
+    try:
+        vis = normalize_visibility(visibility)
+    except ValueError:
+        vis = "admin_only"
+    tel_token = set_telemetry_context(user_id=user_id, channel="ingestion", operation="kb_embed_ingest")
     try:
         raw_text = ""
         if filename.lower().endswith(".pdf"):
@@ -95,44 +108,83 @@ async def process_document_background(file_path: str, filename: str):
                 raw_text = f.read()
 
         if not raw_text.strip():
-            await record_document(filename, 0, status="failed_empty")
+            await record_document(filename, 0, status="failed_empty", visibility=vis)
             return
 
         chunks = chunk_text(raw_text)
-        await init_qdrant()
+        qc = await init_qdrant()
+        # Remove prior chunks for same filename to avoid stale duplicate payloads
+        if qc is not None:
+            try:
+                await qc.delete(
+                    collection_name=COLLECTION_NAME,
+                    points_selector=Filter(
+                        should=[
+                            FieldCondition(key="source_file", match=MatchValue(value=filename)),
+                            FieldCondition(key="source", match=MatchValue(value=filename)),
+                        ]
+                    ),
+                )
+            except Exception:
+                pass
 
         metadatas = [
-            {"source_file": filename, "source": filename, "chunk_index": idx}
+            {
+                "source_file": filename,
+                "source": filename,
+                "chunk_index": idx,
+                "is_approved": True,
+                "visibility": vis,
+            }
             for idx in range(len(chunks))
         ]
 
         indexed_count = await ingest_documents(texts=chunks, metadatas=metadatas)
 
-        await record_document(filename, indexed_count, status="indexed")
-        print(f"[Ingestion Complete] Successfully indexed {indexed_count} hybrid chunks from {filename}")
+        await record_document(filename, indexed_count, status="indexed", is_approved=1, visibility=vis, visibility_sync_status="synced")
+        bump_kb_acl_version()
+        print(f"[Ingestion Complete] Successfully indexed {indexed_count} hybrid chunks from {filename} (visibility={vis})")
 
     except Exception as e:
         print(f"[Ingestion Failed] Error processing {filename}: {str(e)}")
-        await record_document(filename, 0, status=f"failed: {str(e)}")
+        await record_document(filename, 0, status=f"failed: {str(e)}", visibility=vis)
+    finally:
+        reset_telemetry_context(tel_token)
 
 @router.post("/upload", status_code=202)
-async def upload_document(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
+async def upload_document(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    visibility: str = Form("admin_only"),
+    current_user: AuthenticatedUser = Depends(require_admin),
+):
+    try:
+        vis = normalize_visibility(visibility)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    clean_name = os.path.basename((file.filename or "").strip())
     allowed_extensions = (".pdf", ".txt", ".md")
-    if not any(file.filename.lower().endswith(ext) for ext in allowed_extensions):
+    if not clean_name or not any(clean_name.lower().endswith(ext) for ext in allowed_extensions):
         raise HTTPException(status_code=400, detail="Unsupported file format. Upload PDF, TXT, or MD.")
 
-    safe_path = os.path.join(UPLOAD_DIR, file.filename)
+    content = await file.read()
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds 50 MB limit.")
+
+    safe_path = os.path.join(UPLOAD_DIR, clean_name)
     with open(safe_path, "wb") as f:
-        content = await file.read()
         f.write(content)
 
-    await record_document(file.filename, 0, status="processing")
-    background_tasks.add_task(process_document_background, safe_path, file.filename)
+    await record_document(clean_name, 0, status="processing", is_approved=1, visibility=vis, visibility_sync_status="synced")
+    bump_kb_acl_version()
+    background_tasks.add_task(process_document_background, safe_path, clean_name, vis, current_user.id)
 
     return {
         "status": "queued",
-        "message": f"Document '{file.filename}' uploaded successfully. Background indexing started.",
-        "filename": file.filename
+        "message": f"Document '{clean_name}' uploaded successfully. Background indexing started.",
+        "filename": clean_name,
+        "visibility": vis,
     }
 
 @router.get("/documents")
@@ -154,8 +206,9 @@ async def remove_document(filename: str):
         except Exception as e:
             print(f"[WARN] Failed to delete physical file {physical_file_path}: {e}")
 
-    # 2. Remove document metadata from SQLite
+    # 2. Remove document metadata from SQLite & invalidate caches
     await delete_document(clean_name)
+    bump_kb_acl_version()
 
     # 3. Remove corresponding points from Qdrant vector store
     try:

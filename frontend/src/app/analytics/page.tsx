@@ -21,6 +21,8 @@ import {
   BarChart3,
   HelpCircle
 } from "lucide-react";
+import { AdminGuard } from "@/components/admin/AdminGuard";
+import { authFetch } from "@/lib/apiClient";
 
 interface ModelMetric {
   model_id: string;
@@ -94,6 +96,14 @@ interface ApiUsageRecord {
 }
 
 export default function AnalyticsDashboardPage() {
+  return (
+    <AdminGuard>
+      <AnalyticsDashboardInner />
+    </AdminGuard>
+  );
+}
+
+function AnalyticsDashboardInner() {
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -107,8 +117,8 @@ export default function AnalyticsDashboardPage() {
     setError(null);
     try {
       const [overviewRes, convosRes] = await Promise.all([
-        fetch("/api/analytics/overview"),
-        fetch("/api/analytics/conversations"),
+        authFetch("/api/analytics/overview"),
+        authFetch("/api/analytics/conversations"),
       ]);
 
       if (!overviewRes.ok || !convosRes.ok) {
@@ -132,7 +142,7 @@ export default function AnalyticsDashboardPage() {
     setSelectedSessionId(sessionId);
     setIsLoadingDrilldown(true);
     try {
-      const res = await fetch(`/api/analytics/conversations?session_id=${encodeURIComponent(sessionId)}`);
+      const res = await authFetch(`/api/analytics/conversations?session_id=${encodeURIComponent(sessionId)}`);
       if (!res.ok) throw new Error("Failed to load conversation details");
       const data = await res.json();
       setDrilldownRecords(data.records || []);

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback } from "react";
+import { authFetch } from "@/lib/apiClient";
 
 export interface SessionState {
   token: string | null;
@@ -34,7 +35,7 @@ export function useLiveKitSession() {
         if (sessionId) {
           params.append("session_id", sessionId);
         }
-        const res = await fetch(`/api/token?${params.toString()}`);
+        const res = await authFetch(`/api/token?${params.toString()}`);
         
         if (!res.ok) {
           const errorData = await res.json().catch(() => ({}));

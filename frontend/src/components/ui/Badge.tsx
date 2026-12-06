@@ -11,6 +11,9 @@ export type BadgeVariant =
   | "pending"
   | "success"
   | "error"
+  | "info"
+  | "warning"
+  | "danger"
   | "neutral";
 
 interface BadgeProps {
@@ -50,6 +53,18 @@ const variantStyles: Record<BadgeVariant, { container: string; dot: string }> = 
     dot: "bg-success",
   },
   error: {
+    container: "bg-danger-subtle text-danger border-danger/30",
+    dot: "bg-danger",
+  },
+  info: {
+    container: "bg-accent-subtle text-accent border-accent/30",
+    dot: "bg-accent",
+  },
+  warning: {
+    container: "bg-warning-subtle text-warning border-warning/30",
+    dot: "bg-warning",
+  },
+  danger: {
     container: "bg-danger-subtle text-danger border-danger/30",
     dot: "bg-danger",
   },

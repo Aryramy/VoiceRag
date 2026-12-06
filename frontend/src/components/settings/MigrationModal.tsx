@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import { AlertTriangle, RefreshCw, CheckCircle2, X, ArrowRight, ShieldCheck } from "lucide-react";
 import { MigrationConflictInfo } from "./types";
+import { authFetch } from "@/lib/apiClient";
 
 interface MigrationModalProps {
   conflictInfo: MigrationConflictInfo;
@@ -27,7 +28,7 @@ export const MigrationModal: React.FC<MigrationModalProps> = ({
     setStatusMessage("Initializing blue-green reindex collection...");
 
     try {
-      const res = await fetch("/api/rag/reindex", {
+      const res = await authFetch("/api/rag/reindex", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

@@ -16,20 +16,28 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.config import settings
+from app.auth.internal_service import INTERNAL_SERVICE_HEADER, get_internal_service_token
 from app.core.qdrant_client import QdrantUnavailableError, init_qdrant, search_qdrant
 from app.graph.nodes import retrieve_node, generate_answer_node
 
 pytestmark = pytest.mark.anyio
 
 
+def _svc_headers():
+    return {INTERNAL_SERVICE_HEADER: get_internal_service_token()}
+
+
 def test_internal_search_returns_503_when_qdrant_client_is_none():
-    """Verify POST /api/internal-search returns 503 with detail='qdrant_unavailable'
+    """Verify POST /api/internal-search enforces service auth and returns 503 with detail='qdrant_unavailable'
     when get_qdrant_client() returns None (NEVER returning 200 with hits=0).
     """
     with patch("app.main.get_qdrant_client", return_value=None):
         with TestClient(app) as client:
+            unauth = client.post("/api/internal-search", json={"query": "request rejection criteria", "top_k": 3})
+            assert unauth.status_code == 401
             res = client.post(
                 "/api/internal-search",
+                headers=_svc_headers(),
                 json={"query": "request rejection criteria", "top_k": 3}
             )
             assert res.status_code == 503, f"Expected 503, got {res.status_code} with body: {res.text}"
@@ -45,6 +53,7 @@ def test_internal_search_returns_503_when_search_raises_qdrant_unavailable():
         with TestClient(app) as client:
             res = client.post(
                 "/api/internal-search",
+                headers=_svc_headers(),
                 json={"query": "request rejection criteria", "top_k": 3}
             )
             assert res.status_code == 503
@@ -130,33 +139,84 @@ async def test_generate_answer_node_preserves_technical_error():
     assert "couldn't find specific information" not in out.get("final_answer", "").lower()
 
 
-def test_live_query_rejection_criteria_performance_and_accuracy():
+def test_live_query_rejection_criteria_performance_and_accuracy(tmp_path, monkeypatch):
     """Verify live query 'request rejection criteria' returns status=200, hits > 0,
-    max_score > 0.30, and latency < 1000 ms once Qdrant and FastAPI are initialized.
+    max_score > 0.30, and latency < 7500 ms against an isolated public KB document.
     """
-    # Test live POST /api/internal-search within lifespan context (which auto-inits Qdrant)
-    with TestClient(app) as client:
-        # Warmup call inside client context to ensure lifespan and reranker are fully booted
-        client.post(
-            "/api/internal-search",
-            json={"query": "request rejection criteria", "top_k": 3}
-        )
+    import asyncio
+    import app.core.database as app_db
+    import app.core.qdrant_client as qc_mod
 
-        t0 = time.perf_counter()
-        res = client.post(
-            "/api/internal-search",
-            json={"query": "request rejection criteria", "top_k": 3}
-        )
-        latency_ms = (time.perf_counter() - t0) * 1000
+    test_db = tmp_path / "qdrant_live_test_app.db"
+    test_qd = tmp_path / "qdrant_live_test_storage"
+    test_qd.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(app_db, "DB_PATH", str(test_db))
+    app_db._loop_connections.clear()
+    app_db.init_db_sync()
+    monkeypatch.setattr(qc_mod, "STORAGE_PATH", str(test_qd))
+    monkeypatch.setattr(qc_mod, "_client", None)
+    monkeypatch.setattr(qc_mod, "_collection_initialized", False)
+    monkeypatch.setattr(qc_mod, "_client_init_failed", False)
 
-        assert res.status_code == 200, f"Expected 200 OK, got {res.status_code}: {res.text}"
-        data = res.json()
-        docs = data.get("docs", [])
-        max_score = data.get("max_score", 0.0)
+    try:
+        with TestClient(app) as client:
+            async def _seed():
+                await qc_mod.ingest_documents(
+                    [
+                        "[Document: Public_SLA.pdf | Section: Request Rejection Criteria]\n"
+                        "Requests failing mandatory request rejection criteria (missing brief, invalid dimensions, "
+                        "or prohibited assets) are rejected cleanly within 4 business hours."
+                    ],
+                    metadatas=[
+                        {
+                            "source_file": "Public_SLA.pdf",
+                            "is_approved": True,
+                            "visibility": "public",
+                        }
+                    ],
+                )
+                await app_db.record_document(
+                    "Public_SLA.pdf",
+                    chunk_count=1,
+                    status="indexed",
+                    is_approved=True,
+                    visibility="public",
+                    visibility_sync_status="synced",
+                )
 
-        print(f"\n[LIVE SEARCH TEST] latency={latency_ms:.2f}ms hits={len(docs)} max_score={max_score:.4f}")
+            asyncio.run(_seed())
 
-        assert len(docs) > 0, f"Expected hits > 0, got {len(docs)}"
-        assert max_score > 0.30, f"Expected max_score > 0.30, got {max_score}"
-        # Target < 500ms warm in production with GPU / fast CPU; allow headroom for Windows CI / CPU jitter with 15 rerank candidates
-        assert latency_ms < 7500.0, f"Expected latency < 7500ms, got {latency_ms:.2f}ms"
+            # Warmup call inside client context to ensure lifespan and reranker are fully booted
+            client.post(
+                "/api/internal-search",
+                headers=_svc_headers(),
+                json={"query": "request rejection criteria", "top_k": 3, "user_role": "user"}
+            )
+
+            t0 = time.perf_counter()
+            res = client.post(
+                "/api/internal-search",
+                headers=_svc_headers(),
+                json={"query": "request rejection criteria", "top_k": 3, "user_role": "user"}
+            )
+            latency_ms = (time.perf_counter() - t0) * 1000
+
+            assert res.status_code == 200, f"Expected 200 OK, got {res.status_code}: {res.text}"
+            data = res.json()
+            docs = data.get("docs", [])
+            max_score = data.get("max_score", 0.0)
+
+            print(f"\n[LIVE SEARCH TEST] latency={latency_ms:.2f}ms hits={len(docs)} max_score={max_score:.4f}")
+
+            assert len(docs) > 0, f"Expected hits > 0, got {len(docs)}"
+            assert max_score > 0.30, f"Expected max_score > 0.30, got {max_score}"
+            # Target < 500ms warm in production with GPU / fast CPU; allow headroom for Windows CI / CPU jitter with 15 rerank candidates
+            assert latency_ms < 7500.0, f"Expected latency < 7500ms, got {latency_ms:.2f}ms"
+    finally:
+        try:
+            if qc_mod._client is not None:
+                asyncio.run(qc_mod._client.close())
+                qc_mod._client = None
+        except Exception:
+            pass
+        app_db._loop_connections.clear()

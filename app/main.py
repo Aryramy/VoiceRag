@@ -7,11 +7,15 @@ os.environ['IS_FASTAPI_SERVER'] = '1'
 from contextlib import asynccontextmanager
 import time
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from livekit.api import AccessToken, VideoGrants
+from app.auth.csrf import validate_origin_header
+from app.auth.dependencies import AuthenticatedUser, get_current_user
+from app.auth.internal_service import require_internal_service
+from app.auth.livekit_control import register_voice_room
 from app.config import settings
-from app.core.database import init_db, close_db_connection
+from app.core.database import init_db, close_db_connection, ensure_owned_session
 from app.core.qdrant_client import (
     search_qdrant,
     init_qdrant,
@@ -32,6 +36,7 @@ from app.api.discovery import router as discovery_router
 from app.api.rag import router as rag_router
 from app.api.internal_router import router as internal_router
 from app.api.auth import router as auth_router
+from app.auth.admin_router import router as admin_rbac_router
 from app.api.admin import router as admin_router
 from app.api.local_llm_routes import router as local_llm_router
 try:
@@ -45,7 +50,14 @@ logger = logging.getLogger("fastapi_main")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     t0 = time.perf_counter()
+    settings.validate_security_config()
     await init_db()
+
+    # 0. Authentication DB migrations & initial admin bootstrap
+    from app.auth.database import get_auth_engine
+    from app.auth.bootstrap import run_auth_migrations, bootstrap_initial_admin
+    run_auth_migrations()
+    bootstrap_initial_admin()
 
     # 1. Qdrant Client & Hybrid Collection Initialization (decoupled)
     try:
@@ -124,6 +136,10 @@ async def lifespan(app: FastAPI):
                 logger.warning(f"[Shutdown][OfflineRAG] Error closing offline RAG pipeline: {ce}")
         await close_qdrant_client()
         await close_db_connection()
+        try:
+            get_auth_engine().dispose()
+        except Exception:
+            pass
 
 
 app = FastAPI(
@@ -134,15 +150,16 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.allowed_origins_list,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "X-Invite-Token", "X-Request-ID"],
 )
 
 
 # Register API routers
 app.include_router(auth_router)
+app.include_router(admin_rbac_router)
 app.include_router(admin_router)
 app.include_router(upload_router)
 app.include_router(chat_router)
@@ -163,15 +180,13 @@ async def health_check():
     indexed_chunks = int(coll_info.get("points_count", 0) or 0)
     return {
         "status": "ok",
-        "environment": "user-space-venv",
-        "qdrant_storage": settings.QDRANT_STORAGE_PATH,
         "collection": settings.QDRANT_COLLECTION_NAME,
         "qdrant_ready": qdrant_ready,
         "indexed_chunks": indexed_chunks,
     }
 
 
-@app.post("/api/internal-search")
+@app.post("/api/internal-search", dependencies=[Depends(require_internal_service)])
 async def internal_search_endpoint(payload: dict):
     t0 = time.perf_counter()
     qc = get_qdrant_client()
@@ -183,6 +198,9 @@ async def internal_search_endpoint(payload: dict):
     top_k = payload.get("top_k", 4)
     min_score = payload.get("min_score_threshold")
     chunk_floor = payload.get("chunk_floor")
+    user_role = str(payload.get("user_role") or "user").strip().lower()
+    from app.auth.acl import allowed_visibilities_for_role
+    allowed_vis = allowed_visibilities_for_role(user_role)
     try:
         docs, max_score = await search_qdrant(
             query=query,
@@ -190,6 +208,8 @@ async def internal_search_endpoint(payload: dict):
             min_score_threshold=min_score,
             chunk_floor=chunk_floor,
             allow_proxy=False,
+            user_role=user_role,
+            allowed_visibilities=allowed_vis,
         )
     except QdrantUnavailableError as e:
         logger.error(f"[internal_search] Qdrant unavailable: {e}")
@@ -207,36 +227,71 @@ async def internal_search_endpoint(payload: dict):
 @app.get("/api/get-join-token")
 @app.get("/api/token")
 async def get_join_token(
-    room_name: str = Query("voice-room-1", description="LiveKit Room Name"),
-    participant_name: str = Query("user-web", description="Participant Identity"),
+    request: Request,
+    room_name: Optional[str] = Query(None, description="LiveKit Room Name"),
+    room: Optional[str] = Query(None, description="Alias for room_name"),
+    participant_name: Optional[str] = Query(None, description="Participant Identity hint"),
+    username: Optional[str] = Query(None, description="Alias for participant_name"),
     session_id: Optional[str] = Query(None, description="Client Session ID for unified voice+text history"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ):
+    validate_origin_header(request)
     if getattr(settings, "effective_voice_provider", "").lower() == "disabled":
         raise HTTPException(
             status_code=400,
             detail="Voice is disabled in Settings (Offline Text-Only Mode). Enable a voice provider in AI Provider & Voice Control Center to use Voice Call."
         )
 
-    api_key = settings.LIVEKIT_API_KEY or "devkey"
-    api_secret = settings.LIVEKIT_API_SECRET or "secret"
+    api_key = (settings.LIVEKIT_API_KEY or "").strip()
+    api_secret = (settings.LIVEKIT_API_SECRET or "").strip()
+    if not api_key or not api_secret:
+        raise HTTPException(status_code=500, detail="LiveKit server credentials are not configured.")
     ws_url = settings.LIVEKIT_URL or "ws://127.0.0.1:7880"
-    
+
+    import uuid as _uuid
+    effective_room = (room_name or room or f"voice-room-{current_user.id[:8]}-{_uuid.uuid4().hex[:8]}").strip()
+    effective_session_id = (session_id or f"voice-{_uuid.uuid4().hex[:12]}").strip()
+
     try:
-        grant = VideoGrants(room_join=True, room=room_name)
+        await ensure_owned_session(effective_session_id, current_user.id)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Access denied to this conversation session.")
+
+    # Derive participant identity server-side bound to authenticated user
+    safe_suffix = (participant_name or username or "").strip().replace(" ", "_")[:24]
+    bound_identity = f"user-{current_user.id}" + (f"-{safe_suffix}" if safe_suffix else "")
+
+    metadata_payload = {
+        "session_id": effective_session_id,
+        "user_id": current_user.id,
+        "role": current_user.role,
+        "jti": current_user.jti,
+        "token_version": current_user.token_version,
+    }
+
+    try:
+        grant = VideoGrants(
+            room_join=True,
+            room=effective_room,
+            can_publish=True,
+            can_subscribe=True,
+            can_update_own_metadata=False,
+        )
         token_builder = (
             AccessToken(api_key, api_secret)
-            .with_identity(participant_name)
+            .with_identity(bound_identity)
+            .with_name(current_user.full_name)
             .with_grants(grant)
+            .with_metadata(json.dumps(metadata_payload))
         )
-        if session_id:
-            token_builder.with_metadata(json.dumps({"session_id": session_id}))
+        register_voice_room(effective_room, current_user.id, effective_session_id, bound_identity)
 
         return {
             "token": token_builder.to_jwt(),
             "url": ws_url,
-            "room": room_name,
-            "participant": participant_name,
-            "session_id": session_id,
+            "room": effective_room,
+            "participant": bound_identity,
+            "session_id": effective_session_id,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate LiveKit token: {str(e)}")

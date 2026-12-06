@@ -2,16 +2,30 @@ import os
 import re
 import shutil
 import logging
+import threading
 from typing import Dict, Any, Optional, List
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from dotenv import dotenv_values
+from app.auth.dependencies import AuthenticatedUser, require_admin
 from app.config import settings
 
 logger = logging.getLogger("api_settings")
-router = APIRouter(prefix="/api/settings", tags=["Settings"])
+router = APIRouter(prefix="/api/settings", tags=["Settings"], dependencies=[Depends(require_admin)])
 
 ENV_FILE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env"))
+_ENV_WRITE_LOCK = threading.Lock()
+
+FORBIDDEN_SETTINGS_KEYS = {
+    "JWT_SECRET",
+    "BOOTSTRAP_ADMIN_PASSWORD",
+    "BOOTSTRAP_ADMIN_EMAIL",
+    "AUTH_DB_URL",
+    "ADMIN_PASSWORD",
+    "ADMIN_SESSION_SECRET",
+    "APP_ENV",
+    "INTERNAL_SERVICE_SECRET",
+}
 
 SECRET_KEYS = {
     "OPENROUTER_API_KEY",
@@ -231,65 +245,78 @@ def get_current_setting(key: str, env_dict: Dict[str, str]) -> str:
     return ""
 
 
+def _sanitize_env_value(val: str) -> str:
+    """Prevent newline injection into .env files."""
+    s = str(val if val is not None else "")
+    return s.replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
+
+
 def write_env_safely(updates: Dict[str, str]) -> None:
     """
     Safely update keys in the .env file while preserving comments, blank lines,
     ordering, and formatting. Creates a temporary atomic file before replacing.
     """
-    lines: List[str] = []
-    if os.path.exists(ENV_FILE_PATH):
-        with open(ENV_FILE_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+    for k in updates.keys():
+        if k in FORBIDDEN_SETTINGS_KEYS:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Modification of security key '{k}' via settings API is forbidden.",
+            )
 
-    updated_keys = set()
-    new_lines = []
-
-    # Regex matching variable assignment: optional export, KEY = VALUE
-    var_pattern = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_0-9]+)\s*=\s*(.*)$")
-
-    for line in lines:
-        match = var_pattern.match(line)
-        if match:
-            prefix = match.group(1)
-            var_name = match.group(2)
-            if var_name in updates:
-                new_val = str(updates[var_name])
-                # Preserve newline
-                new_lines.append(f"{prefix}{var_name}={new_val}\n")
-                updated_keys.add(var_name)
-                continue
-        new_lines.append(line)
-
-    # Any new keys that weren't present in the existing file
-    missing_keys = [k for k in updates.keys() if k not in updated_keys]
-    if missing_keys:
-        if new_lines and not new_lines[-1].endswith("\n"):
-            new_lines[-1] += "\n"
-        new_lines.append("\n# Custom / Appended Settings\n")
-        for k in missing_keys:
-            new_lines.append(f"{k}={updates[k]}\n")
-
-    # Atomic write via temp file
-    temp_path = f"{ENV_FILE_PATH}.tmp"
-    backup_path = f"{ENV_FILE_PATH}.bak"
-    try:
-        with open(temp_path, "w", encoding="utf-8") as f:
-            f.writelines(new_lines)
-
-        # Create backup of current .env if it exists
+    with _ENV_WRITE_LOCK:
+        lines: List[str] = []
         if os.path.exists(ENV_FILE_PATH):
-            shutil.copy2(ENV_FILE_PATH, backup_path)
+            with open(ENV_FILE_PATH, "r", encoding="utf-8") as f:
+                lines = f.readlines()
 
-        os.replace(temp_path, ENV_FILE_PATH)
-        logger.info(f"Successfully updated {len(updates)} keys in {ENV_FILE_PATH}")
-    except Exception as e:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-        logger.error(f"Failed to write to .env safely: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update environment file: {str(e)}"
-        )
+        updated_keys = set()
+        new_lines = []
+
+        # Regex matching variable assignment: optional export, KEY = VALUE
+        var_pattern = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_0-9]+)\s*=\s*(.*)$")
+
+        for line in lines:
+            match = var_pattern.match(line)
+            if match:
+                prefix = match.group(1)
+                var_name = match.group(2)
+                if var_name in updates:
+                    new_val = _sanitize_env_value(updates[var_name])
+                    new_lines.append(f"{prefix}{var_name}={new_val}\n")
+                    updated_keys.add(var_name)
+                    continue
+            new_lines.append(line)
+
+        # Any new keys that weren't present in the existing file
+        missing_keys = [k for k in updates.keys() if k not in updated_keys]
+        if missing_keys:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
+            new_lines.append("\n# Custom / Appended Settings\n")
+            for k in missing_keys:
+                new_lines.append(f"{k}={_sanitize_env_value(updates[k])}\n")
+
+        # Atomic write via temp file
+        temp_path = f"{ENV_FILE_PATH}.tmp"
+        backup_path = f"{ENV_FILE_PATH}.bak"
+        try:
+            with open(temp_path, "w", encoding="utf-8") as f:
+                f.writelines(new_lines)
+
+            # Create backup of current .env if it exists
+            if os.path.exists(ENV_FILE_PATH):
+                shutil.copy2(ENV_FILE_PATH, backup_path)
+
+            os.replace(temp_path, ENV_FILE_PATH)
+            logger.info(f"Successfully updated {len(updates)} keys in {ENV_FILE_PATH}")
+        except Exception as e:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            logger.error(f"Failed to write to .env safely: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to update environment file: {str(e)}"
+            )
 
 
 CONFIG_VERSION_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".config_version.json"))
@@ -502,6 +529,11 @@ async def update_settings(payload: SettingsUpdateRequest):
     ignored_keys: List[str] = []
 
     for key, value in payload.settings.items():
+        if key in FORBIDDEN_SETTINGS_KEYS:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Modification of security key '{key}' via settings API is forbidden.",
+            )
         clean_val = str(value).strip() if value is not None else ""
 
         # Check if secret and masked/sentinel
@@ -526,9 +558,15 @@ async def update_settings(payload: SettingsUpdateRequest):
         os.environ[key] = clean_val
         if hasattr(settings, key):
             try:
-                # Type cast if field exists in Settings
-                field_type = type(getattr(settings, key))
-                setattr(settings, key, field_type(clean_val))
+                cur_attr = getattr(settings, key)
+                if isinstance(cur_attr, bool):
+                    setattr(settings, key, clean_val.lower() in ("true", "1", "yes", "on"))
+                elif isinstance(cur_attr, int):
+                    setattr(settings, key, int(clean_val))
+                elif isinstance(cur_attr, float):
+                    setattr(settings, key, float(clean_val))
+                else:
+                    setattr(settings, key, clean_val or None if cur_attr is None else clean_val)
             except Exception:
                 setattr(settings, key, clean_val)
 
@@ -550,11 +588,14 @@ async def update_settings(payload: SettingsUpdateRequest):
 
 
 @router.post("/test")
-async def test_connection(payload: Dict[str, Any]):
+async def test_connection(
+    payload: Dict[str, Any],
+    current_user: AuthenticatedUser = Depends(require_admin),
+):
     """Compatibility bridge for connection testing from settings UI."""
     from app.api.discovery import ConnectionTestRequest, test_provider_connection
     req = ConnectionTestRequest(**payload)
-    return await test_provider_connection(req)
+    return await test_provider_connection(req, current_user=current_user)
 
 
 class AgentSettingsPayload(BaseModel):

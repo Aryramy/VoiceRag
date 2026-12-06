@@ -549,6 +549,7 @@ async def stream_local_chat(
     scrub_think_tags: bool = True,
     api_key: str = "",
     num_ctx: int = 4096,
+    usage_out: Optional[Dict[str, Any]] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Unified streaming generator for local LLM engines.
@@ -605,6 +606,10 @@ async def stream_local_chat(
                             prompt_eval_duration = data.get("prompt_eval_duration", 0) or 0
                             prompt_eval_ms = round(prompt_eval_duration / 1_000_000, 2) if prompt_eval_duration > 100_000 else round(float(prompt_eval_duration), 2)
                             eval_count = data.get("eval_count", 0)
+                            if usage_out is not None:
+                                usage_out["input_tokens"] = int(prompt_eval_count or 0)
+                                usage_out["output_tokens"] = int(eval_count or 0)
+                                usage_out["has_usage"] = bool(prompt_eval_count or eval_count)
                             eval_duration = data.get("eval_duration", 0) or 0
                             eval_ms = round(eval_duration / 1_000_000, 2) if eval_duration > 100_000 else round(float(eval_duration), 2)
                             load_duration = data.get("load_duration", 0) or 0
@@ -662,6 +667,11 @@ async def stream_local_chat(
                         break
                     try:
                         data = json.loads(data_str)
+                        if usage_out is not None and isinstance(data.get("usage"), dict):
+                            u_obj = data["usage"]
+                            usage_out["input_tokens"] = int(u_obj.get("prompt_tokens") or u_obj.get("input_tokens") or 0)
+                            usage_out["output_tokens"] = int(u_obj.get("completion_tokens") or u_obj.get("output_tokens") or 0)
+                            usage_out["has_usage"] = bool(usage_out["input_tokens"] or usage_out["output_tokens"])
                         choices = data.get("choices", [])
                         if choices:
                             delta = choices[0].get("delta", {})

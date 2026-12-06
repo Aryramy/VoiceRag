@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional
 import httpx
 from qdrant_client import AsyncQdrantClient
+from app.core.database import get_telemetry_context, record_usage_background
 from qdrant_client.models import (
     Distance,
     VectorParams,
@@ -201,12 +202,67 @@ async def get_active_collection_info(collection_name: str = COLLECTION_NAME) -> 
         }
 
 
-async def embed_texts_for_provider(texts: List[str], provider: str, model: str) -> List[List[float]]:
+def _record_qdrant_telemetry(
+    *,
+    capability: str,
+    operation: str,
+    provider: str,
+    model_id: str,
+    input_tokens: int = 0,
+    usage_source: str = "estimated_chars",
+    latency_ms: float = 0.0,
+    provider_cost_usd: Optional[float] = None,
+    channel_override: Optional[str] = None,
+    status: str = "success",
+    error_message: Optional[str] = None,
+) -> None:
+    try:
+        ctx = get_telemetry_context()
+        record_usage_background(
+            request_id=str(uuid.uuid4()),
+            session_id=ctx.get("session_id"),
+            user_id=ctx.get("user_id"),
+            channel=channel_override or ctx.get("channel") or "text",
+            capability=capability,
+            operation=operation,
+            provider=provider,
+            model_id=model_id,
+            input_tokens=int(input_tokens or 0),
+            provider_cost_usd=provider_cost_usd,
+            usage_source=usage_source,
+            latency_ms=latency_ms,
+            status=status,
+            error_message=error_message,
+        )
+    except Exception as e:
+        logger.warning(f"[Telemetry] qdrant_client failed to schedule telemetry: {e}")
+
+
+async def embed_texts_for_provider(
+    texts: List[str],
+    provider: str,
+    model: str,
+    operation: str = "kb_embed_ingest",
+    channel: Optional[str] = "ingestion",
+) -> List[List[float]]:
     """Generates dense vector embeddings for documents according to target provider."""
+    t0 = time.perf_counter()
     p = provider.lower().strip()
+    est_tokens = sum(max(1, len(t) // 4) for t in texts) if texts else 0
     if p in ("local", "fastembed"):
         emb = get_dense_embeddings()
-        return emb.embed_documents(texts)
+        vecs = emb.embed_documents(texts)
+        _record_qdrant_telemetry(
+            capability="embedding",
+            operation=operation,
+            channel_override=channel,
+            provider="local",
+            model_id=model or DENSE_MODEL_NAME,
+            input_tokens=est_tokens,
+            usage_source="estimated_chars",
+            latency_ms=(time.perf_counter() - t0) * 1000,
+        )
+        return vecs
     
     if p == "gemini":
         from google import genai
@@ -215,14 +271,25 @@ async def embed_texts_for_provider(texts: List[str], provider: str, model: str) 
             raise ValueError("GEMINI_API_KEY is required to generate Gemini embeddings.")
         client = genai.Client(api_key=api_key)
         results = []
+        used_model = model or "text-embedding-004"
         for text in texts:
             resp = await client.aio.models.embed_content(
-                model=model or "text-embedding-004",
+                model=used_model,
                 contents=text
             )
             # Handle response vector format
             vec = resp.embedding.values if hasattr(resp, "embedding") else resp.embeddings[0].values
             results.append(list(vec))
+        _record_qdrant_telemetry(
+            capability="embedding",
+            operation=operation,
+            channel_override=channel,
+            provider="gemini",
+            model_id=used_model,
+            input_tokens=est_tokens,
+            usage_source="estimated_chars",
+            latency_ms=(time.perf_counter() - t0) * 1000,
+        )
         return results
 
     # OpenAI / OpenRouter
@@ -230,17 +297,35 @@ async def embed_texts_for_provider(texts: List[str], provider: str, model: str) 
     if not api_key:
         raise ValueError(f"API key is required for {provider} embeddings.")
     base_url = settings.effective_embedding_base_url or "https://api.openai.com/v1"
+    used_model = model or "text-embedding-3-small"
     
     async with httpx.AsyncClient(timeout=30.0) as client:
         headers = {"Authorization": f"Bearer {api_key}"}
         resp = await client.post(
             f"{base_url.rstrip('/')}/embeddings",
             headers=headers,
-            json={"model": model or "text-embedding-3-small", "input": texts}
+            json={"model": used_model, "input": texts}
         )
         if resp.status_code != 200:
             raise RuntimeError(f"Embedding API error {resp.status_code}: {resp.text}")
-        data = resp.json().get("data", [])
+        resp_json = resp.json()
+        data = resp_json.get("data", [])
+        usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
+        in_tok = int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0)
+        usage_src = "provider_exact" if in_tok > 0 else "estimated_chars"
+        raw_cost = usage.get("cost")
+        prov_cost = float(raw_cost) if isinstance(raw_cost, (int, float)) else None
+        _record_qdrant_telemetry(
+            capability="embedding",
+            operation=operation,
+            channel_override=channel,
+            provider=p,
+            model_id=used_model,
+            input_tokens=in_tok if in_tok > 0 else est_tokens,
+            usage_source=usage_src,
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            provider_cost_usd=prov_cost,
+        )
         return [item["embedding"] for item in data]
 
 
@@ -400,6 +485,23 @@ async def init_qdrant() -> AsyncQdrantClient | None:
             )
             logger.info(f"[Qdrant] Created new hybrid collection: {COLLECTION_NAME}")
 
+        # Ensure payload indexes exist for pre-retrieval authorization filtering
+        from qdrant_client.models import PayloadSchemaType
+        for idx_field, idx_schema in (
+            ("visibility", PayloadSchemaType.KEYWORD),
+            ("is_approved", PayloadSchemaType.BOOL),
+            ("source_file", PayloadSchemaType.KEYWORD),
+            ("source", PayloadSchemaType.KEYWORD),
+        ):
+            try:
+                await _client.create_payload_index(
+                    collection_name=COLLECTION_NAME,
+                    field_name=idx_field,
+                    field_schema=idx_schema,
+                )
+            except Exception:
+                pass
+
         # Retrieve points count for clean startup diagnostics
         info = await _client.get_collection(COLLECTION_NAME)
         points_count = getattr(info, "points_count", 0) or 0
@@ -443,7 +545,18 @@ async def ingest_documents(texts: List[str], metadatas: List[Dict[str, Any]] | N
 
     await init_qdrant()
 
+    t_ing0 = time.perf_counter()
     dense_embeddings = get_dense_embeddings().embed_documents(texts)
+    _record_qdrant_telemetry(
+        capability="embedding",
+        operation="kb_embed_ingest",
+        channel_override=get_telemetry_context().get("channel") or "ingestion",
+        provider="local",
+        model_id=DENSE_MODEL_NAME,
+        input_tokens=sum(max(1, len(t) // 4) for t in texts),
+        usage_source="estimated_chars",
+        latency_ms=(time.perf_counter() - t_ing0) * 1000,
+    )
 
     # FastEmbed BM25 returns a generator, it MUST be cast to a list before iteration
     sparse_generator = get_sparse_embeddings().embed(texts)
@@ -455,7 +568,9 @@ async def ingest_documents(texts: List[str], metadatas: List[Dict[str, Any]] | N
         payload = dict(metadatas[i]) if metadatas and i < len(metadatas) else {}
         payload["page_content"] = texts[i]
         payload["text"] = texts[i]
-        payload["is_approved"] = payload.get("is_approved", True)
+        payload["is_approved"] = bool(payload.get("is_approved", True))
+        vis = str(payload.get("visibility") or "").strip().lower()
+        payload["visibility"] = vis if vis in ("public", "admin_only") else "admin_only"
         if "source_file" in payload and "source" not in payload:
             payload["source"] = payload["source_file"]
         elif "source" in payload and "source_file" not in payload:
@@ -486,10 +601,11 @@ async def set_document_approval_in_qdrant(filename: str, is_approved: bool) -> b
         from qdrant_client.models import Filter, FieldCondition, MatchValue
         await client.set_payload(
             collection_name=COLLECTION_NAME,
-            payload={"is_approved": is_approved},
+            payload={"is_approved": bool(is_approved)},
             points=Filter(
-                must=[
-                    FieldCondition(key="source_file", match=MatchValue(value=filename))
+                should=[
+                    FieldCondition(key="source_file", match=MatchValue(value=filename)),
+                    FieldCondition(key="source", match=MatchValue(value=filename)),
                 ]
             )
         )
@@ -497,6 +613,69 @@ async def set_document_approval_in_qdrant(filename: str, is_approved: bool) -> b
     except Exception as e:
         logger.error(f"[Qdrant] Failed to update document approval in Qdrant for {filename}: {e}")
         return False
+
+
+async def set_document_visibility_in_qdrant(filename: str, visibility: str) -> bool:
+    """Update visibility payload across all chunks belonging to filename."""
+    if visibility not in ("public", "admin_only", "quarantined"):
+        raise ValueError("Invalid visibility value.")
+    client = get_qdrant_client()
+    if not client:
+        return False
+    try:
+        from qdrant_client.models import Filter, FieldCondition, MatchValue
+        await client.set_payload(
+            collection_name=COLLECTION_NAME,
+            payload={"visibility": visibility},
+            points=Filter(
+                should=[
+                    FieldCondition(key="source_file", match=MatchValue(value=filename)),
+                    FieldCondition(key="source", match=MatchValue(value=filename)),
+                ]
+            ),
+        )
+        return True
+    except Exception as e:
+        logger.error(f"[Qdrant] Failed to update document visibility in Qdrant for {filename}: {e}")
+        return False
+
+
+async def verify_document_visibility_in_qdrant(filename: str, expected_visibility: str) -> Tuple[bool, int, int]:
+    """Verify all chunks for filename in Qdrant carry expected_visibility. Returns (ok, total, matched)."""
+    client = get_qdrant_client()
+    if not client:
+        return False, 0, 0
+    try:
+        from qdrant_client.models import Filter, FieldCondition, MatchValue
+        doc_filter = Filter(
+            should=[
+                FieldCondition(key="source_file", match=MatchValue(value=filename)),
+                FieldCondition(key="source", match=MatchValue(value=filename)),
+            ]
+        )
+        total = 0
+        matched = 0
+        offset = None
+        while True:
+            pts, next_offset = await client.scroll(
+                collection_name=COLLECTION_NAME,
+                scroll_filter=doc_filter,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for pt in pts:
+                total += 1
+                if (pt.payload or {}).get("visibility") == expected_visibility:
+                    matched += 1
+            if next_offset is None:
+                break
+            offset = next_offset
+        return total == matched, total, matched
+    except Exception as e:
+        logger.error(f"[Qdrant] Failed to verify document visibility for {filename}: {e}")
+        return False, 0, 0
 
 
 _WORD_TO_DIGIT = {
@@ -553,15 +732,40 @@ def expand_query_for_retrieval(query: str) -> str:
     return q
 
 
+def build_visibility_filter(allowed_visibilities: Tuple[str, ...]):
+    """Build mandatory Qdrant pre-retrieval Filter requiring approved + allowed visibility."""
+    from qdrant_client.models import Filter, FieldCondition, MatchAny, MatchValue
+    eff_vis = [v for v in (allowed_visibilities or ("public",)) if v in ("public", "admin_only")]
+    if not eff_vis:
+        eff_vis = ["__none__"]
+    return Filter(
+        must=[
+            FieldCondition(key="is_approved", match=MatchValue(value=True)),
+            FieldCondition(key="visibility", match=MatchAny(any=eff_vis)),
+        ]
+    )
+
+
 async def search_qdrant(
     query: str,
     top_k: int = 4,
     min_score_threshold: Optional[float] = None,
     chunk_floor: Optional[float] = None,
     allow_proxy: bool = True,
+    user_role: str = "user",
+    allowed_visibilities: Optional[Tuple[str, ...]] = None,
 ) -> Tuple[List[Dict[str, Any]], float]:
-    """Hybrid Search (Dense + Sparse BM25 via RRF Prefetch) with Cross-Encoder / Calibrated Reranking."""
+    """Hybrid Search (Dense + Sparse BM25 via RRF Prefetch) with Pre-Retrieval Visibility Filter & Reranking."""
     if not query or query.strip().upper() in ("", "N/A", "NONE", "NULL"):
+        return [], 0.0
+
+    from app.auth.acl import allowed_visibilities_for_role
+    role_scope = allowed_visibilities_for_role(user_role)
+    if allowed_visibilities is not None:
+        eff_visibilities = tuple(v for v in allowed_visibilities if v in role_scope)
+    else:
+        eff_visibilities = role_scope
+    if not eff_visibilities:
         return [], 0.0
 
     t_total_start = time.perf_counter()
@@ -572,14 +776,21 @@ async def search_qdrant(
         try:
             http_c = get_http_client()
             t_proxy0 = time.perf_counter()
-            proxy_payload = {"query": query, "top_k": top_k}
+            proxy_payload = {
+                "query": query,
+                "top_k": top_k,
+                "user_role": user_role,
+                "allowed_visibilities": list(eff_visibilities),
+            }
             if min_score_threshold is not None:
                 proxy_payload["min_score_threshold"] = min_score_threshold
             if chunk_floor is not None:
                 proxy_payload["chunk_floor"] = chunk_floor
+            from app.auth.internal_service import INTERNAL_SERVICE_HEADER, get_internal_service_token
             res = await http_c.post(
                 "http://127.0.0.1:8000/api/internal-search",
                 json=proxy_payload,
+                headers={INTERNAL_SERVICE_HEADER: get_internal_service_token()},
             )
             t_proxy_ms = (time.perf_counter() - t_proxy0) * 1000
             t_total_ms = (time.perf_counter() - t_total_start) * 1000
@@ -626,14 +837,21 @@ async def search_qdrant(
         try:
             http_c = get_http_client()
             t_proxy0 = time.perf_counter()
-            proxy_payload = {"query": query, "top_k": top_k}
+            proxy_payload = {
+                "query": query,
+                "top_k": top_k,
+                "user_role": user_role,
+                "allowed_visibilities": list(eff_visibilities),
+            }
             if min_score_threshold is not None:
                 proxy_payload["min_score_threshold"] = min_score_threshold
             if chunk_floor is not None:
                 proxy_payload["chunk_floor"] = chunk_floor
+            from app.auth.internal_service import INTERNAL_SERVICE_HEADER, get_internal_service_token
             res = await http_c.post(
                 "http://127.0.0.1:8000/api/internal-search",
                 json=proxy_payload,
+                headers={INTERNAL_SERVICE_HEADER: get_internal_service_token()},
             )
             t_proxy_ms = (time.perf_counter() - t_proxy0) * 1000
             t_total_ms = (time.perf_counter() - t_total_start) * 1000
@@ -664,21 +882,38 @@ async def search_qdrant(
     t_embed0 = time.perf_counter()
     coll_info = await get_active_collection_info(COLLECTION_NAME)
     active_dim = coll_info.get("dense_dim", 384)
+    embed_prov = "local"
+    embed_model = DENSE_MODEL_NAME
+    embed_tokens = max(1, len(search_query) // 4)
+    embed_source = "estimated_chars"
+    embed_prov_cost: Optional[float] = None
     if active_dim == 768 and settings.GEMINI_API_KEY:
         from google import genai
         client = genai.Client(api_key=settings.GEMINI_API_KEY)
-        resp = await client.aio.models.embed_content(model="text-embedding-004", contents=search_query)
+        embed_prov = "gemini"
+        embed_model = "text-embedding-004"
+        resp = await client.aio.models.embed_content(model=embed_model, contents=search_query)
         dense_vector = list(resp.embedding.values if hasattr(resp, "embedding") else resp.embeddings[0].values)
     elif active_dim in (1536, 3072) and (settings.effective_embedding_api_key or settings.OPENAI_API_KEY):
         api_key = settings.effective_embedding_api_key or settings.OPENAI_API_KEY
         base_url = settings.effective_embedding_base_url or "https://api.openai.com/v1"
+        embed_prov = settings.effective_embedding_provider or "openai"
+        embed_model = settings.effective_embedding_model or "text-embedding-3-small"
         async with httpx.AsyncClient(timeout=10.0) as http_client:
             resp = await http_client.post(
                 f"{base_url.rstrip('/')}/embeddings",
                 headers={"Authorization": f"Bearer {api_key}"},
-                json={"model": settings.effective_embedding_model or "text-embedding-3-small", "input": search_query}
+                json={"model": embed_model, "input": search_query}
             )
-            dense_vector = resp.json()["data"][0]["embedding"]
+            resp_json = resp.json()
+            dense_vector = resp_json["data"][0]["embedding"]
+            usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
+            in_tok = int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0)
+            if in_tok > 0:
+                embed_tokens = in_tok
+                embed_source = "provider_exact"
+            if isinstance(usage.get("cost"), (int, float)):
+                embed_prov_cost = float(usage["cost"])
     else:
         dense_emb = get_dense_embeddings()
         dense_vector = await dense_emb.aembed_query(search_query)
@@ -687,11 +922,24 @@ async def search_qdrant(
     sparse_generator = sparse_emb.embed([search_query])
     sparse_vector = list(sparse_generator)[0]
     t_embed_ms = (time.perf_counter() - t_embed0) * 1000
+    _record_qdrant_telemetry(
+        capability="embedding",
+        operation="kb_embed_query",
+        provider=embed_prov,
+        model_id=embed_model,
+        input_tokens=embed_tokens,
+        usage_source=embed_source,
+        latency_ms=t_embed_ms,
+        provider_cost_usd=embed_prov_cost,
+    )
+
+    auth_filter = build_visibility_filter(eff_visibilities)
 
     prefetch = [
         Prefetch(
             query=dense_vector,
             using="dense",
+            filter=auth_filter,
             limit=40,
         ),
         Prefetch(
@@ -700,6 +948,7 @@ async def search_qdrant(
                 values=sparse_vector.values.tolist(),
             ),
             using="sparse",
+            filter=auth_filter,
             limit=40,
         ),
     ]
@@ -712,6 +961,7 @@ async def search_qdrant(
                 collection_name=COLLECTION_NAME,
                 prefetch=prefetch,
                 query=FusionQuery(fusion=Fusion.RRF),
+                query_filter=auth_filter,
                 with_vectors=["dense"],
                 limit=40,
             )
@@ -736,11 +986,32 @@ async def search_qdrant(
     if q_norm > 0:
         q_vec /= q_norm
 
+    from app.core.database import get_documents_auth_map
+    source_names = [
+        str((hit.payload or {}).get("source_file") or (hit.payload or {}).get("source") or "").strip()
+        for hit in points
+    ]
+    auth_map = await get_documents_auth_map(source_names)
+
     candidate_docs = []
     for hit in points:
         payload = hit.payload or {}
-        if payload.get("is_approved") is False:
+        # Fail-closed payload check
+        if payload.get("is_approved") is not True:
             continue
+        chunk_vis = payload.get("visibility")
+        if chunk_vis not in eff_visibilities:
+            continue
+        # Fail-closed authoritative SQLite metadata verification
+        src_name = str(payload.get("source_file") or payload.get("source") or "").strip()
+        auth_row = auth_map.get(src_name)
+        if not src_name or auth_row is None:
+            continue
+        if int(auth_row.get("is_approved", 0) or 0) != 1:
+            continue
+        if auth_row.get("visibility") not in eff_visibilities:
+            continue
+
         text = payload.get("text") or payload.get("page_content") or ""
         if text:
             doc_vec = getattr(hit, "vector", None)
@@ -761,7 +1032,8 @@ async def search_qdrant(
                 "score": round(calib_cos, 4),
                 "cos_score": round(calib_cos, 4),
                 "raw_cos": raw_cos,
-                "source_file": payload.get("source_file", payload.get("source", "Knowledge Base")),
+                "source_file": src_name,
+                "visibility": auth_row.get("visibility"),
                 "chunk_index": payload.get("chunk_index", 0),
             })
 
@@ -804,6 +1076,17 @@ async def search_qdrant(
             t_rerank0 = time.perf_counter()
             doc_texts = [(d["text"] or "")[:1250] for d in top_candidates]
             rerank_scores = await asyncio.to_thread(lambda: list(reranker.rerank(search_query, doc_texts)))
+            rerank_ms = (time.perf_counter() - t_rerank0) * 1000
+            rerank_tokens = max(1, len(search_query) // 4) + sum(max(1, len(dt) // 4) for dt in doc_texts)
+            _record_qdrant_telemetry(
+                capability="rerank",
+                operation="rerank",
+                provider="local",
+                model_id=RERANKER_MODEL_NAME,
+                input_tokens=rerank_tokens,
+                usage_source="estimated_chars",
+                latency_ms=rerank_ms,
+            )
             dense_semantic_match = any(d.get("cos_score", 0.0) > 0.0 for d in top_candidates)
             lexical_anchors = _extract_lexical_anchors(query)
             for d, raw_score in zip(top_candidates, rerank_scores):

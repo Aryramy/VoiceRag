@@ -37,6 +37,7 @@ import {
 import { SecretKeyField } from "@/components/ui/SecretKeyField";
 import { StickySaveBar } from "@/components/ui/StickySaveBar";
 import { Toast } from "@/components/ui/Toast";
+import { authFetch } from "@/lib/apiClient";
 
 export type AIProviderId = "gemini" | "openai" | "openrouter" | "cheaperinference" | "local";
 
@@ -295,7 +296,7 @@ export function UnifiedAiSettings() {
   const loadSettings = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch("/api/settings");
+      const res = await authFetch("/api/settings");
       if (!res.ok) throw new Error("Failed to load settings from server");
       const data = await res.json();
 
@@ -309,7 +310,7 @@ export function UnifiedAiSettings() {
       }
 
       try {
-        const agentRes = await fetch("/api/settings/agent");
+        const agentRes = await authFetch("/api/settings/agent");
         if (agentRes.ok) {
           const agentData = await agentRes.json();
           flat["AGENT_NAME"] = agentData.agent_name || "Apex";
@@ -377,7 +378,7 @@ export function UnifiedAiSettings() {
         params.set("api_key", targetKey);
       }
       const qs = params.toString();
-      const res = await fetch(`/api/local-llm/status${qs ? `?${qs}` : ""}`, {
+      const res = await authFetch(`/api/local-llm/status${qs ? `?${qs}` : ""}`, {
         headers: { Accept: "application/json" },
         cache: "no-store",
       });
@@ -435,7 +436,7 @@ export function UnifiedAiSettings() {
 
   const fetchCatalog = async () => {
     try {
-      const res = await fetch("/api/local-llm/catalog");
+      const res = await authFetch("/api/local-llm/catalog");
       if (res.ok) {
         const data = await res.json();
         if (data.hardware) {
@@ -468,7 +469,7 @@ export function UnifiedAiSettings() {
     });
 
     try {
-      const resChat = await fetch("/api/local-llm/pull", {
+      const resChat = await authFetch("/api/local-llm/pull", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -530,7 +531,7 @@ export function UnifiedAiSettings() {
         model: embedModelToPull,
       });
 
-      const resEmbed = await fetch("/api/local-llm/pull", {
+      const resEmbed = await authFetch("/api/local-llm/pull", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -606,7 +607,7 @@ export function UnifiedAiSettings() {
   const handleAutoDetectServer = async () => {
     setIsDetecting(true);
     try {
-      const res = await fetch("/api/local-llm/detect", { method: "POST" });
+      const res = await authFetch("/api/local-llm/detect", { method: "POST" });
       const data = await res.json();
       const detectedServer =
         data.servers && Array.isArray(data.servers) && data.servers.length > 0
@@ -657,7 +658,7 @@ export function UnifiedAiSettings() {
         runtime: settings["LOCAL_CHAT_RUNTIME"] || "ollama",
       };
 
-      const res = await fetch("/api/local-llm/test", {
+      const res = await authFetch("/api/local-llm/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -717,7 +718,7 @@ export function UnifiedAiSettings() {
           headers["x-api-key"] = currentApiKey;
         }
 
-        const res = await fetch(`/api/providers/${selectedProvider}/models?capability=llm`, {
+        const res = await authFetch(`/api/providers/${selectedProvider}/models?capability=llm`, {
           headers,
           cache: "no-store",
         });
@@ -763,7 +764,7 @@ export function UnifiedAiSettings() {
           headers["x-api-key"] = voiceKey;
         }
 
-        const res = await fetch(`/api/providers/${voiceProv}/models?capability=tts`, {
+        const res = await authFetch(`/api/providers/${voiceProv}/models?capability=tts`, {
           headers,
           cache: "no-store",
         });
@@ -822,7 +823,7 @@ export function UnifiedAiSettings() {
         }
 
         const query = activeTtsModel ? `?model=${encodeURIComponent(activeTtsModel)}` : "";
-        const res = await fetch(`/api/providers/${voiceProv}/voices${query}`, {
+        const res = await authFetch(`/api/providers/${voiceProv}/voices${query}`, {
           headers,
           cache: "no-store",
         });
@@ -897,7 +898,7 @@ export function UnifiedAiSettings() {
         base_url: currentBaseUrl || undefined,
       };
 
-      const res = await fetch("/api/providers/test", {
+      const res = await authFetch("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -949,7 +950,7 @@ export function UnifiedAiSettings() {
         api_key: settings[keyEnvName] && !settings[keyEnvName].includes("****") ? settings[keyEnvName] : undefined,
       };
 
-      const res = await fetch("/api/providers/test", {
+      const res = await authFetch("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -1027,7 +1028,7 @@ export function UnifiedAiSettings() {
         delta["STT_PROVIDER"] = selectedProvider;
       }
 
-      const res = await fetch("/api/settings", {
+      const res = await authFetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ settings: delta }),
@@ -1044,7 +1045,7 @@ export function UnifiedAiSettings() {
         custom_system_prompt: settings["CUSTOM_SYSTEM_PROMPT"] || "",
       };
 
-      await fetch("/api/settings/agent", {
+      await authFetch("/api/settings/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(agentPayload),
@@ -1075,7 +1076,7 @@ export function UnifiedAiSettings() {
     if (!confirm("Reset Agent Personality & System Prompt to factory defaults?")) return;
 
     try {
-      const res = await fetch("/api/settings/agent/reset", { method: "POST" });
+      const res = await authFetch("/api/settings/agent/reset", { method: "POST" });
       if (!res.ok) throw new Error("Failed to reset agent instructions");
       const data = await res.json();
 

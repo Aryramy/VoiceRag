@@ -16,6 +16,7 @@ import {
   ChevronDown
 } from "lucide-react";
 import { CapabilityType, ProviderSummary, DiscoveredModel, TestConnectionResult } from "./types";
+import { authFetch } from "@/lib/apiClient";
 
 interface CapabilityCardProps {
   capability: CapabilityType;
@@ -135,7 +136,7 @@ export const CapabilityCard: React.FC<CapabilityCardProps> = ({
         baseUrlToSend = formSettings["OPENAI_BASE_URL"] || undefined;
       }
 
-      const res = await fetch("/api/providers/test", {
+      const res = await authFetch("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

@@ -55,7 +55,14 @@ from app.graph.nodes import (
     romanize_script,
     normalize_context_chunk,
 )
-from app.core.database import get_chat_history, save_chat_message, record_api_usage
+from app.core.database import (
+    get_chat_history,
+    save_chat_message,
+    record_api_usage,
+    record_usage_background,
+    set_telemetry_context,
+    reset_telemetry_context,
+)
 from app.core.pricing import calculate_cost
 import time
 from app.worker.audio_pipeline import strip_citations_for_tts
@@ -64,6 +71,8 @@ from app.worker.adapters import (
     create_tts_adapter,
     create_realtime_model,
     build_gemini_live_instructions,
+    install_realtime_thinking_hook,
+    pop_realtime_thinking_tokens,
 )
 from app.core.qdrant_client import search_qdrant, get_reranker, expand_query_for_retrieval
 
@@ -132,6 +141,7 @@ def _extract_chunk_section_and_page(raw_text: str) -> Tuple[str, str]:
 async def retrieve_kb_tool_payload(
     query: str,
     timeout: float = 8.0,
+    user_role: str = "user",
 ) -> Tuple[str, List[Dict[str, Any]], int]:
     """Retrieve and format 5-6 distinct KB chunks within a ~6,000-char (~1,500 token) budget.
 
@@ -158,6 +168,7 @@ async def retrieve_kb_tool_payload(
             top_k=6,
             min_score_threshold=active_threshold,
             chunk_floor=active_chunk_floor,
+            user_role=user_role,
         ),
         timeout=timeout,
     )
@@ -327,6 +338,7 @@ async def check_semantic_route(
     # 2. Out-of-process HTTP proxy to FastAPI /api/internal-route with strict 50ms timeout
     try:
         from app.core.qdrant_client import get_http_client
+        from app.auth.internal_service import INTERNAL_SERVICE_HEADER, get_internal_service_token
         http_c = get_http_client()
         resp = await http_c.post(
             "http://127.0.0.1:8000/api/internal-route",
@@ -335,6 +347,7 @@ async def check_semantic_route(
                 "last_assistant_message": last_assistant_message,
                 "session_id": session_id,
             },
+            headers={INTERNAL_SERVICE_HEADER: get_internal_service_token()},
             timeout=0.050,  # 50 ms strict timeout
         )
         if resp.status_code == 200:
@@ -618,6 +631,27 @@ def _reload_env_settings():
     except Exception as e:
         logger.warning(f"[LiveKit Worker] Failed to reload .env settings: {e}")
 
+def validate_worker_session(user_id: str, jti: str, token_version: int) -> Optional[str]:
+    """Validate LiveKit participant session against voicerag_auth.db; returns DB role or None."""
+    try:
+        from app.auth.database import auth_db_session
+        from app.auth.sessions import is_session_valid
+        with auth_db_session() as db:
+            res = is_session_valid(
+                db,
+                user_id=user_id,
+                jti=jti,
+                token_version=int(token_version),
+            )
+            if res is None:
+                return None
+            user, _sess = res
+            return user.role
+    except Exception as exc:
+        logger.warning(f"[LiveKitAuth] Session validation error: {exc}")
+        return None
+
+
 @server.rtc_session()
 async def entrypoint(ctx: JobContext):
     os.environ["IS_WORKER"] = "1"
@@ -645,22 +679,48 @@ async def entrypoint(ctx: JobContext):
     participant = await ctx.wait_for_participant()
     logger.info(f"Participant joined room: {participant.identity}")
 
-    # Resolve real session_id: check participant metadata or room metadata
+    # Resolve real session_id and bound auth identity from participant/room metadata
     bound_session_id = None
-    if participant and getattr(participant, "metadata", None):
+    bound_user_id: Optional[str] = None
+    bound_jti: Optional[str] = None
+    bound_token_version: Optional[int] = None
+    bound_role: str = "user"
+    for meta_raw in (
+        getattr(participant, "metadata", None) if participant else None,
+        getattr(ctx.room, "metadata", None),
+    ):
+        if not meta_raw:
+            continue
         try:
-            p_meta = json.loads(participant.metadata)
-            if isinstance(p_meta, dict) and p_meta.get("session_id"):
-                bound_session_id = str(p_meta["session_id"])
+            meta = json.loads(meta_raw)
         except Exception:
-            pass
-    if not bound_session_id and getattr(ctx.room, "metadata", None):
-        try:
-            r_meta = json.loads(ctx.room.metadata)
-            if isinstance(r_meta, dict) and r_meta.get("session_id"):
-                bound_session_id = str(r_meta["session_id"])
-        except Exception:
-            pass
+            continue
+        if isinstance(meta, dict):
+            if not bound_session_id and meta.get("session_id"):
+                bound_session_id = str(meta["session_id"])
+            if not bound_user_id and meta.get("user_id"):
+                bound_user_id = str(meta["user_id"])
+            if not bound_jti and meta.get("jti"):
+                bound_jti = str(meta["jti"])
+            if bound_token_version is None and meta.get("token_version") is not None:
+                bound_token_version = int(meta["token_version"])
+
+    if bound_user_id or bound_jti:
+        if not (bound_user_id and bound_jti and bound_token_version is not None):
+            logger.warning("[LiveKitAuth] Incomplete participant auth metadata; rejecting session.")
+            ctx.shutdown("Unauthorized session metadata.")
+            return
+        validated_role = validate_worker_session(bound_user_id, bound_jti, bound_token_version)
+        if validated_role is None:
+            logger.warning(f"[LiveKitAuth] Revoked or invalid session for user={bound_user_id}; shutting down.")
+            ctx.shutdown("Session revoked or expired.")
+            return
+        bound_role = validated_role
+    elif settings.is_production:
+        logger.warning("[LiveKitAuth] Unauthenticated LiveKit join blocked in production.")
+        ctx.shutdown("Authentication required.")
+        return
+
     if bound_session_id:
         session_id = bound_session_id
         logger.info(f"[LiveKit] Bound worker to existing client session: {session_id}")
@@ -741,6 +801,7 @@ async def entrypoint(ctx: JobContext):
         )
 
         live_instructions = build_gemini_live_instructions()
+        install_realtime_thinking_hook()
         realtime_llm = create_realtime_model(voice=live_voice_id, instructions=live_instructions)
 
         # Native RealtimeModel session: NO Silero VAD, NO GeminiSTT, NO GeminiLiveTTSAdapter
@@ -752,12 +813,13 @@ async def entrypoint(ctx: JobContext):
         persist_queue: asyncio.Queue[tuple[str, str, str]] = asyncio.Queue()
         pending_citations_ref: List[List[Dict[str, Any]]] = [[]]
         autotitled_ref = [False]
+        tool_used_in_turn = [False]
 
         async def _db_persist_worker():
             while True:
                 sender, content, citations_json = await persist_queue.get()
                 try:
-                    await save_chat_message(session_id, sender, content, citations_json)
+                    await save_chat_message(session_id, sender, content, citations_json, user_id=bound_user_id)
                     if sender == "user" and not autotitled_ref[0]:
                         autotitled_ref[0] = True
                         asyncio.create_task(_maybe_autotitle_session(session_id, content))
@@ -798,8 +860,18 @@ async def entrypoint(ctx: JobContext):
             asyncio.create_task(update_agent_state("thinking", searching_kb=True))
 
             hit_count = 0
+            tool_used_in_turn[0] = True
+            _tel_tok = set_telemetry_context(
+                session_id=session_id,
+                user_id=bound_user_id,
+                channel="voice_live",
+            )
             try:
-                payload, formatted_cites, hit_count = await retrieve_kb_tool_payload(query, timeout=8.0)
+                payload, formatted_cites, hit_count = await retrieve_kb_tool_payload(
+                    query,
+                    timeout=8.0,
+                    user_role=bound_role,
+                )
             except asyncio.TimeoutError:
                 logger.warning(f"[GeminiLive][RAG] search_knowledge_base timed out after 8.0s for '{query}'")
                 pending_citations_ref[0] = []
@@ -813,6 +885,7 @@ async def entrypoint(ctx: JobContext):
                 pending_citations_ref[0] = []
                 return "Knowledge base lookup encountered a temporary error. Apologize briefly and ask the user to try again."
             finally:
+                reset_telemetry_context(_tel_tok)
                 t_tool1 = time.perf_counter()
                 logger.info(
                     f"[PERF] tool_response_sent name=search_knowledge_base "
@@ -905,11 +978,71 @@ async def entrypoint(ctx: JobContext):
                 pending_citations_ref[0] = []
                 persist_queue.put_nowait(("agent", text_val, json.dumps(cites)))
 
+        @session.on("metrics_collected")
+        def on_live_metrics_collected(ev):
+            try:
+                m = getattr(ev, "metrics", ev)
+                req_id = getattr(m, "request_id", None) or f"{session_id}_{int(time.time()*1000)}"
+                in_details = getattr(m, "input_token_details", None)
+                out_details = getattr(m, "output_token_details", None)
+                raw_in = int(getattr(m, "input_tokens", 0) or 0)
+                raw_out = int(getattr(m, "output_tokens", 0) or 0)
+
+                text_in = int(getattr(in_details, "text_tokens", 0) or 0) if in_details else 0
+                audio_in = int(getattr(in_details, "audio_tokens", 0) or 0) if in_details else 0
+                cached_in = int(getattr(in_details, "cached_tokens", 0) or 0) if in_details else 0
+                if text_in == 0 and raw_in > audio_in:
+                    text_in = max(0, raw_in - audio_in)
+
+                text_out = int(getattr(out_details, "text_tokens", 0) or 0) if out_details else 0
+                audio_out = int(getattr(out_details, "audio_tokens", 0) or 0) if out_details else 0
+                if text_out == 0 and raw_out > audio_out:
+                    text_out = max(0, raw_out - audio_out)
+
+                thinking_t = pop_realtime_thinking_tokens(str(req_id))
+                duration_s = float(getattr(m, "duration", 0.0) or 0.0)
+                op = "live_tool_call" if tool_used_in_turn[0] else "live_audio_turn"
+                tool_used_in_turn[0] = False
+
+                if (text_in + text_out + audio_in + audio_out + thinking_t + cached_in) <= 0:
+                    return
+
+                record_usage_background(
+                    request_id=str(req_id),
+                    session_id=session_id,
+                    user_id=bound_user_id,
+                    channel="voice_live",
+                    capability="live_model",
+                    operation=op,
+                    provider="gemini",
+                    model_id=live_model_id,
+                    input_tokens=text_in,
+                    output_tokens=text_out,
+                    cached_tokens=cached_in,
+                    thinking_tokens=thinking_t,
+                    audio_input_tokens=audio_in,
+                    audio_output_tokens=audio_out,
+                    usage_source="provider_exact",
+                    latency_ms=max(0.0, duration_s * 1000.0),
+                    status="success",
+                    metadata_json={
+                        "total_tokens": int(getattr(m, "total_tokens", 0) or 0),
+                        "thinking_tokens": thinking_t,
+                    },
+                )
+            except Exception as m_err:
+                logger.warning(f"[GeminiLive][Telemetry] Failed processing live metrics: {m_err}")
+
         await session.start(room=ctx.room, agent=agent)
 
         async def idle_live_config_watcher():
             while True:
                 await asyncio.sleep(2.0)
+                if bound_user_id and bound_jti and bound_token_version is not None:
+                    if validate_worker_session(bound_user_id, bound_jti, bound_token_version) is None:
+                        logger.warning(f"[LiveKitAuth] Active GeminiLive session revoked for user={bound_user_id}")
+                        asyncio.create_task(_cleanup_and_shutdown("session_revoked"))
+                        return
                 if not sync_manager.is_turn_in_progress:
                     async with sync_manager.turn_lock:
                         await sync_manager.check_and_reload_if_needed()
@@ -933,6 +1066,11 @@ async def entrypoint(ctx: JobContext):
                         await bg_task
                     except (asyncio.CancelledError, Exception):
                         pass
+            try:
+                from app.core.database import close_db_connection
+                await close_db_connection()
+            except Exception:
+                pass
             try:
                 ctx.shutdown(reason=reason)
             except Exception as shutdown_err:
@@ -1067,13 +1205,8 @@ async def entrypoint(ctx: JobContext):
         )
         turn_id = f"{session_id}_{int(t_speech_committed * 1000)}"
 
-        # Compute STT duration and cost for telemetry
+        # Compute STT duration for telemetry
         stt_duration = max(1.0, len(user_transcript.split()) * 0.4)
-        stt_cost, stt_est = calculate_cost(
-            model_id=settings.effective_stt_model,
-            service_type="stt",
-            audio_duration_seconds=stt_duration,
-        )
 
         # -------------------------------------------------------------
         # Gate 1: Noise & Phantom Hallucination Filter
@@ -1084,46 +1217,50 @@ async def entrypoint(ctx: JobContext):
                 logger.info(
                     f"[Gate 1] Dropped unaddressed noise/phantom speech: reason='{drop_reason}', char_count={len(user_transcript)}"
                 )
-                asyncio.create_task(record_api_usage(
+                record_usage_background(
                     request_id=f"{turn_id}_stt_dropped",
-                    conversation_id=session_id,
-                    service_type="stt",
+                    session_id=session_id,
+                    user_id=bound_user_id,
+                    channel="voice_modular",
+                    capability="stt",
+                    operation="stt_transcribe",
                     provider=settings.effective_stt_provider,
                     model_id=settings.effective_stt_model,
                     audio_duration_seconds=stt_duration,
-                    cost_usd=stt_cost,
-                    is_estimated=stt_est,
+                    usage_source="estimated",
                     status="dropped",
                     metadata_json={
                         "dropped_by_gate1": True,
                         "reason": drop_reason,
                         "char_count": len(user_transcript),
-                    }
-                ))
+                    },
+                )
                 sync_manager.is_turn_in_progress = False
                 await update_agent_state("idle")
                 return
 
         # Record valid incoming STT request
-        asyncio.create_task(record_api_usage(
+        record_usage_background(
             request_id=f"{turn_id}_stt",
-            conversation_id=session_id,
-            service_type="stt",
+            session_id=session_id,
+            user_id=bound_user_id,
+            channel="voice_modular",
+            capability="stt",
+            operation="stt_transcribe",
             provider=settings.effective_stt_provider,
             model_id=settings.effective_stt_model,
             audio_duration_seconds=stt_duration,
-            cost_usd=stt_cost,
-            is_estimated=stt_est,
+            usage_source="estimated",
             status="success",
-            metadata_json={"transcript": user_transcript}
-        ))
+            metadata_json={"transcript": user_transcript},
+        )
 
         # Check DB for previous assistant message to resolve sticky context & questions
         session_db_history: List[Dict[str, Any]] = []
         last_asst_text: Optional[str] = None
         last_session_lang: str = "en"
         try:
-            session_db_history = await get_chat_history(session_id, limit=50)
+            session_db_history = await get_chat_history(session_id, limit=50, user_id=bound_user_id)
             for msg in reversed(session_db_history):
                 if msg.get("sender") == "agent":
                     if not last_asst_text:
@@ -1194,7 +1331,7 @@ async def entrypoint(ctx: JobContext):
         is_local_llm = settings.effective_llm_provider == "local"
         config = {
             "configurable": {
-                "thread_id": session_id,
+                "thread_id": f"{bound_user_id}::{session_id}" if bound_user_id else session_id,
                 "api_key": api_key,
                 "openrouter_key": api_key,
                 "max_tokens": 150 if is_local_llm else settings.LOCAL_MAX_TOKENS,
@@ -1231,12 +1368,14 @@ async def entrypoint(ctx: JobContext):
             "needs_retrieval": initial_needs_retrieval,
             "messages": messages_to_pass,
             "session_id": session_id,
-            "request_id": turn_id
+            "request_id": turn_id,
+            "user_id": bound_user_id,
+            "user_role": bound_role,
         }
 
         # Persist user speech to SQLite
         try:
-            await save_chat_message(session_id, "user", user_transcript)
+            await save_chat_message(session_id, "user", user_transcript, user_id=bound_user_id)
         except Exception as e:
             logger.warning(f"Failed to save user speech to DB: {e}")
         
@@ -1278,7 +1417,7 @@ async def entrypoint(ctx: JobContext):
             # Persist agent response and citations to SQLite
             try:
                 citations_json = json.dumps(citations)
-                await save_chat_message(session_id, "agent", raw_answer, citations_json)
+                await save_chat_message(session_id, "agent", raw_answer, citations_json, user_id=bound_user_id)
             except Exception as e:
                 logger.warning(f"Failed to save agent response to DB: {e}")
 
@@ -1329,27 +1468,26 @@ async def entrypoint(ctx: JobContext):
 
             if hasattr(tts, "session_id"):
                 tts.session_id = session_id
+            if hasattr(tts, "user_id"):
+                tts.user_id = bound_user_id
 
-            # If not native Gemini TTS, track here
+            # If not native Gemini TTS, track character-billed / OpenAI-compatible TTS here
             if settings.effective_tts_provider != "gemini":
-                tts_cost, tts_est = calculate_cost(
-                    model_id=settings.effective_tts_model,
-                    service_type="tts",
-                    character_count=len(spoken_text),
-                    audio_duration_seconds=max(1.0, len(spoken_text.split()) * 0.4)
-                )
-                asyncio.create_task(record_api_usage(
+                record_usage_background(
                     request_id=f"{turn_id}_tts",
-                    conversation_id=session_id,
-                    service_type="tts",
+                    session_id=session_id,
+                    user_id=bound_user_id,
+                    channel="voice_modular",
+                    capability="tts",
+                    operation="tts_synthesize",
                     provider=settings.effective_tts_provider,
                     model_id=settings.effective_tts_model,
                     character_count=len(spoken_text),
-                    cost_usd=tts_cost,
-                    is_estimated=tts_est,
+                    audio_duration_seconds=max(1.0, len(spoken_text.split()) * 0.4),
+                    usage_source="provider_exact",
                     status="success",
-                    metadata_json={"character_count": len(spoken_text)}
-                ))
+                    metadata_json={"character_count": len(spoken_text)},
+                )
 
             await update_agent_state("speaking", searching_kb=False)
             logger.info(
@@ -1391,10 +1529,15 @@ async def entrypoint(ctx: JobContext):
     )
     await session.start(room=ctx.room, agent=agent)
 
-    # Background idle configuration monitor for zero-turn periods
+    # Background idle configuration monitor for zero-turn periods & out-of-turn session revocation
     async def idle_config_watcher():
         while True:
             await asyncio.sleep(2.0)
+            if bound_user_id and bound_jti and bound_token_version is not None:
+                if validate_worker_session(bound_user_id, bound_jti, bound_token_version) is None:
+                    logger.warning(f"[LiveKitAuth] Active StandardVoice session revoked for user={bound_user_id}")
+                    asyncio.create_task(_cleanup_standard_session("session_revoked"))
+                    return
             if not sync_manager.is_turn_in_progress:
                 async with sync_manager.turn_lock:
                     await sync_manager.check_and_reload_if_needed()
@@ -1413,6 +1556,11 @@ async def entrypoint(ctx: JobContext):
                 await watcher_task
             except (asyncio.CancelledError, Exception):
                 pass
+        try:
+            from app.core.database import close_db_connection
+            await close_db_connection()
+        except Exception:
+            pass
         try:
             ctx.shutdown(reason=reason)
         except Exception as shutdown_err:

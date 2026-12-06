@@ -3,7 +3,8 @@ import json
 import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from app.auth.dependencies import require_admin
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -20,7 +21,7 @@ from app.services.local_llm_service import (
 )
 
 logger = logging.getLogger("api_local_llm")
-router = APIRouter(prefix="/api/local-llm", tags=["Local LLM"])
+router = APIRouter(prefix="/api/local-llm", tags=["Local LLM"], dependencies=[Depends(require_admin)])
 
 CATALOG_PATH = Path(__file__).resolve().parent.parent / "config" / "local_model_catalog.json"
 

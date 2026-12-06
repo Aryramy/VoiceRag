@@ -18,6 +18,8 @@ class AgenticVoiceState(TypedDict, total=False):
     detected_language: str
     session_id: str
     request_id: str
+    user_id: Optional[str]
+    user_role: Optional[str]
     telemetry: List[Dict[str, Any]]
     technical_error: Optional[str]
 

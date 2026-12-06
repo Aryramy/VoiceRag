@@ -229,6 +229,54 @@ class Settings(BaseSettings):
     ADMIN_PASSWORD: str = "admin123"
     ADMIN_SESSION_SECRET: str = "voicerag_secret_admin_session_key_2026"
 
+    # Production RBAC V3 Configuration
+    APP_ENV: str = "development"
+    AUTH_DB_URL: str = "sqlite:///./data/voicerag_auth.db"
+    JWT_SECRET: str = ""
+    COOKIE_SECURE: bool = False
+    APP_BASE_URL: str = "http://127.0.0.1:3000"
+    ALLOWED_ORIGINS: str = "http://127.0.0.1:3000,http://localhost:3000"
+    BOOTSTRAP_ADMIN_EMAIL: str = ""
+    BOOTSTRAP_ADMIN_PASSWORD: str = ""
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    CSRF_PROTECTION_ENABLED: bool = True
+
+    @property
+    def is_production(self) -> bool:
+        return (self.APP_ENV or "development").strip().lower() in ("prod", "production")
+
+    @property
+    def allowed_origins_list(self) -> List[str]:
+        raw = (self.ALLOWED_ORIGINS or "").strip()
+        if not raw:
+            return []
+        return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
+
+    def validate_security_config(self) -> None:
+        """Validate critical security settings at startup. Never silently allow insecure production defaults."""
+        origins = self.allowed_origins_list
+        if "*" in origins:
+            raise RuntimeError("ALLOWED_ORIGINS must never contain wildcard '*' when credentialed cookies are enabled.")
+
+        jwt_secret = (self.JWT_SECRET or "").strip()
+        weak_secrets = {
+            "",
+            "secret",
+            "changeme",
+            "voicerag_secret_admin_session_key_2026",
+            "<GENERATE_64_CHARACTER_RANDOM_HEX_SECRET>",
+        }
+        if self.is_production:
+            if jwt_secret in weak_secrets or len(jwt_secret) < 32:
+                raise RuntimeError("Production startup blocked: JWT_SECRET must be at least 32 characters and cryptographically random.")
+            if not self.COOKIE_SECURE:
+                raise RuntimeError("Production startup blocked: COOKIE_SECURE must be true over HTTPS.")
+            if not origins:
+                raise RuntimeError("Production startup blocked: ALLOWED_ORIGINS must explicitly list allowed browser origins.")
+        else:
+            if not jwt_secret or jwt_secret in weak_secrets:
+                raise RuntimeError("JWT_SECRET is missing or uses a forbidden placeholder. Generate one with secrets.token_hex(32).")
+
     # OpenRouter LLM / Embedding configuration (Primary upstream routing)
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"

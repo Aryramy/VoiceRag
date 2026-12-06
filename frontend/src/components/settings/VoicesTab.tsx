@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { VoicePersona, VoiceTestStatus } from "./types";
+import { authFetch } from "@/lib/apiClient";
 
 interface VoicesTabProps {
   formSettings: Record<string, string>;
@@ -299,7 +300,7 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
     }));
 
     try {
-      const res = await fetch("/api/providers/test", {
+      const res = await authFetch("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

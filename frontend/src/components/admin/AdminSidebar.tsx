@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import {
   LayoutDashboard,
   BookOpen,
@@ -15,9 +15,11 @@ import {
   Sun,
   Moon,
   Shield,
-  Layers,
+  Users,
+  ScrollText,
 } from "lucide-react";
 import { SidebarShell } from "@/components/ui/SidebarShell";
+import { useAuth } from "@/context/AuthContext";
 
 interface NavItem {
   label: string;
@@ -34,10 +36,22 @@ const NAV_ITEMS: NavItem[] = [
     description: "System pulse & metrics",
   },
   {
+    label: "Users & Invitations",
+    href: "/admin/users",
+    icon: Users,
+    description: "Accounts, roles & invites",
+  },
+  {
     label: "Knowledge Base",
     href: "/admin/documents",
     icon: BookOpen,
-    description: "Approvals & vector index",
+    description: "Visibility, approvals & index",
+  },
+  {
+    label: "Audit Logs",
+    href: "/admin/audit-logs",
+    icon: ScrollText,
+    description: "Append-only security trail",
   },
   {
     label: "Models & Routing",
@@ -67,7 +81,7 @@ const NAV_ITEMS: NavItem[] = [
 
 export function AdminSidebar() {
   const pathname = usePathname();
-  const router = useRouter();
+  const { user, logout } = useAuth();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [isDark, setIsDark] = useState(true);
 
@@ -85,14 +99,7 @@ export function AdminSidebar() {
 
   const handleLogout = async () => {
     setIsLoggingOut(true);
-    try {
-      await fetch("/api/auth/logout", { method: "POST" });
-    } catch (e) {
-      console.error("Logout error:", e);
-    } finally {
-      router.push("/admin/login");
-      router.refresh();
-    }
+    await logout();
   };
 
   return (
@@ -135,10 +142,21 @@ export function AdminSidebar() {
             </span>
           </button>
 
+          {/* Admin Identity */}
+          {user && (
+            <div className="px-3 py-1.5 mb-1 rounded-lg bg-surface-subtle/60 border border-border/60">
+              <div className="text-[11px] font-medium text-content-primary truncate">
+                {user.full_name || user.email}
+              </div>
+              <div className="text-[10px] text-content-muted truncate">{user.email}</div>
+            </div>
+          )}
+
           {/* Logout */}
           <button
             onClick={handleLogout}
             disabled={isLoggingOut}
+            data-testid="admin-signout-btn"
             className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-danger-content hover:bg-danger/10 transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />

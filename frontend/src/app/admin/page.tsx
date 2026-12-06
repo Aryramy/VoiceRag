@@ -14,6 +14,8 @@ import {
   CheckCircle2,
   AlertTriangle,
   RefreshCw,
+  Users,
+  ScrollText,
 } from "lucide-react";
 import { MetricCard } from "@/components/ui/MetricCard";
 import { Badge } from "@/components/ui/Badge";
@@ -47,6 +49,7 @@ export default function AdminOverviewPage() {
       ]);
 
       const analytics = analyticsRes.ok ? await analyticsRes.json() : {};
+      const ov = analytics.overview || analytics;
       const docs = docsRes.ok ? await docsRes.json() : { documents: [] };
       const diag = diagRes.ok ? await diagRes.json() : {};
 
@@ -54,9 +57,9 @@ export default function AdminOverviewPage() {
 
       setData({
         analytics: {
-          total_cost_usd: analytics.total_cost_usd || 0,
-          total_conversations: analytics.total_conversations || 0,
-          total_requests: analytics.total_requests || 0,
+          total_cost_usd: ov.total_cost_usd || 0,
+          total_conversations: ov.total_conversations || 0,
+          total_requests: ov.total_requests || 0,
         },
         approvedDocsCount: approved,
         totalDocsCount: (docs.documents || []).length,
@@ -153,6 +156,52 @@ export default function AdminOverviewPage() {
             </div>
             <div className="pt-4 text-[11px] font-medium text-accent">
               Manage documents →
+            </div>
+          </Link>
+
+          <Link
+            href="/admin/users"
+            className="p-5 rounded-xl border border-border bg-surface hover:bg-surface-hover hover:border-accent/40 transition-all group flex flex-col justify-between"
+          >
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="p-2 rounded-lg bg-accent/10 text-accent">
+                  <Users className="w-5 h-5" />
+                </div>
+                <ArrowRight className="w-4 h-4 text-content-muted group-hover:text-accent group-hover:translate-x-0.5 transition-all" />
+              </div>
+              <div className="font-semibold text-sm text-content-primary">
+                Users & Invitations
+              </div>
+              <p className="text-xs text-content-muted">
+                Issue single-use invitations, manage Admin/User roles, and revoke compromised accounts.
+              </p>
+            </div>
+            <div className="pt-4 text-[11px] font-medium text-accent">
+              Manage access →
+            </div>
+          </Link>
+
+          <Link
+            href="/admin/audit-logs"
+            className="p-5 rounded-xl border border-border bg-surface hover:bg-surface-hover hover:border-accent/40 transition-all group flex flex-col justify-between"
+          >
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="p-2 rounded-lg bg-accent/10 text-accent">
+                  <ScrollText className="w-5 h-5" />
+                </div>
+                <ArrowRight className="w-4 h-4 text-content-muted group-hover:text-accent group-hover:translate-x-0.5 transition-all" />
+              </div>
+              <div className="font-semibold text-sm text-content-primary">
+                Security Audit Logs
+              </div>
+              <p className="text-xs text-content-muted">
+                Inspect immutable authentication, RBAC role changes, invitation lifecycle, and RAG abstention events.
+              </p>
+            </div>
+            <div className="pt-4 text-[11px] font-medium text-accent">
+              Inspect audit trail →
             </div>
           </Link>
 

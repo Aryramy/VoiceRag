@@ -206,10 +206,18 @@ class TestFastAPIInternalRouteEndpoint:
         get_semantic_router().initialize()
         return TestClient(app)
 
+    @staticmethod
+    def _internal_headers():
+        from app.auth.internal_service import INTERNAL_SERVICE_HEADER, get_internal_service_token
+        return {INTERNAL_SERVICE_HEADER: get_internal_service_token()}
+
     def test_post_internal_route_social_match(self, test_client):
-        """POST /api/internal-route returns matched=True for social turns."""
+        """POST /api/internal-route requires internal token and returns matched=True for social turns."""
+        unauth = test_client.post("/api/internal-route", json={"query": "This is amazing."})
+        assert unauth.status_code == 401
         response = test_client.post(
             "/api/internal-route",
+            headers=self._internal_headers(),
             json={"query": "This is amazing."}
         )
         assert response.status_code == 200
@@ -224,6 +232,7 @@ class TestFastAPIInternalRouteEndpoint:
         """POST /api/internal-route fails closed (matched=False) for domain queries."""
         response = test_client.post(
             "/api/internal-route",
+            headers=self._internal_headers(),
             json={"query": "What is the SLA for graphic design requests?"}
         )
         assert response.status_code == 200
@@ -235,6 +244,7 @@ class TestFastAPIInternalRouteEndpoint:
         """POST /api/internal-route suppresses CLOSING_ACK if previous assistant msg was a question."""
         response = test_client.post(
             "/api/internal-route",
+            headers=self._internal_headers(),
             json={
                 "query": "Sure, I will let you know.",
                 "last_assistant_message": "Shall I proceed with your refund?"

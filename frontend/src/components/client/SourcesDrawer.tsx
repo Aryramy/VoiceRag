@@ -18,6 +18,7 @@ import {
 export interface SourceDocument {
   id?: number;
   filename: string;
+  visibility?: "public" | "admin_only" | "quarantined";
   chunk_count: number;
   uploaded_at?: string;
 }
@@ -176,8 +177,8 @@ export function SourcesDrawer({
                           </div>
                         </div>
                       </div>
-                      <Badge variant="approved">
-                        Verified
+                      <Badge variant={doc.visibility === "admin_only" ? "warning" : "approved"}>
+                        {doc.visibility === "admin_only" ? "Admin Only" : "Public Verified"}
                       </Badge>
                     </div>
                   </div>

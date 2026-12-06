@@ -1,30 +1,13 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-export function middleware(request: NextRequest) {
-  const { pathname, search } = request.nextUrl;
-  const sessionCookie = request.cookies.get("admin_session")?.value;
-
-  // 1. If visiting /admin/login while already holding an active session cookie, redirect to /admin
-  if (pathname === "/admin/login") {
-    if (sessionCookie && sessionCookie.includes(".")) {
-      return NextResponse.redirect(new URL("/admin", request.url));
-    }
-    return NextResponse.next();
-  }
-
-  // 2. Protect all other /admin routes
-  if (pathname.startsWith("/admin")) {
-    if (!sessionCookie || !sessionCookie.includes(".")) {
-      const returnUrl = encodeURIComponent(`${pathname}${search}`);
-      const loginUrl = new URL(`/admin/login?returnUrl=${returnUrl}`, request.url);
-      return NextResponse.redirect(loginUrl);
-    }
-  }
-
+export function middleware(_request: NextRequest) {
+  // Authentication and role gating are enforced client-side by <AuthProvider> / <AdminGuard>
+  // (preserving the browser's exact origin without 127.0.0.1 <-> localhost redirect drift)
+  // and server-side on every FastAPI route via HttpOnly JWT + CSRF checks.
   return NextResponse.next();
 }
 
 export const config = {
-  matcher: ["/admin/:path*"],
+  matcher: ["/", "/login", "/accept-invite", "/admin/:path*", "/settings/:path*", "/analytics/:path*"],
 };

@@ -8,7 +8,8 @@ import os
 import time
 import logging
 from typing import Dict, List, Optional, Any
-from fastapi import APIRouter, BackgroundTasks, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from app.auth.dependencies import AuthenticatedUser, require_admin
 from pydantic import BaseModel, Field
 import pymupdf4llm
 from qdrant_client.models import (
@@ -24,7 +25,14 @@ from qdrant_client.models import (
 )
 
 from app.config import settings
-from app.core.database import list_documents, record_document
+from app.auth.acl import bump_kb_acl_version
+from app.core.database import (
+    get_document,
+    list_documents,
+    record_document,
+    set_telemetry_context,
+    reset_telemetry_context,
+)
 from app.core.qdrant_client import (
     get_qdrant_client,
     get_sparse_embeddings,
@@ -37,7 +45,7 @@ from app.api.upload import UPLOAD_DIR, chunk_text
 from app.api.settings import write_env_safely
 
 logger = logging.getLogger("api_rag")
-router = APIRouter(prefix="/api/rag", tags=["RAG & Vector DB"])
+router = APIRouter(prefix="/api/rag", tags=["RAG & Vector DB"], dependencies=[Depends(require_admin)])
 
 # Global in-memory reindex state
 _REINDEX_STATE: Dict[str, Any] = {
@@ -75,7 +83,12 @@ class ReindexStatusResponse(BaseModel):
     finished_at: Optional[float] = None
 
 
-async def execute_blue_green_reindex(target_prov: str, target_dim: int, target_model: str):
+async def execute_blue_green_reindex(
+    target_prov: str,
+    target_dim: int,
+    target_model: str,
+    user_id: Optional[str] = None,
+):
     """Background task executing zero-downtime blue-green re-indexing."""
     global _REINDEX_STATE
     qc = get_qdrant_client()
@@ -84,6 +97,7 @@ async def execute_blue_green_reindex(target_prov: str, target_dim: int, target_m
         _REINDEX_STATE["error_message"] = "Could not initialize Qdrant client."
         return
 
+    tel_token = set_telemetry_context(user_id=user_id, channel="ingestion", operation="kb_embed_ingest")
     try:
         _REINDEX_STATE["status"] = "running"
         _REINDEX_STATE["progress"] = 0.0
@@ -108,6 +122,8 @@ async def execute_blue_green_reindex(target_prov: str, target_dim: int, target_m
         try:
             await qc.create_payload_index(versioned_collection, "source_file", field_schema="keyword")
             await qc.create_payload_index(versioned_collection, "source", field_schema="keyword")
+            await qc.create_payload_index(versioned_collection, "visibility", field_schema="keyword")
+            await qc.create_payload_index(versioned_collection, "is_approved", field_schema="bool")
         except Exception:
             pass
 
@@ -122,10 +138,18 @@ async def execute_blue_green_reindex(target_prov: str, target_dim: int, target_m
         sparse_embedder = get_sparse_embeddings()
         total_indexed_chunks = 0
 
-        # 3. Re-chunk and re-embed all files
+        # 3. Re-chunk and re-embed all files while preserving authoritative approval & visibility
         for idx, filename in enumerate(all_files):
             file_path = os.path.join(UPLOAD_DIR, filename)
             try:
+                existing_doc = await get_document(filename)
+                doc_approved = bool(int(existing_doc.get("is_approved", 1))) if existing_doc else True
+                doc_visibility = (
+                    existing_doc.get("visibility")
+                    if existing_doc and existing_doc.get("visibility") in ("public", "admin_only", "quarantined")
+                    else "quarantined"
+                )
+
                 raw_text = ""
                 if filename.lower().endswith(".pdf"):
                     raw_text = pymupdf4llm.to_markdown(file_path)
@@ -164,13 +188,21 @@ async def execute_blue_green_reindex(target_prov: str, target_dim: int, target_m
                                     "chunk_index": c_idx,
                                     "page_content": chunks[c_idx],
                                     "text": chunks[c_idx],
+                                    "is_approved": doc_approved,
+                                    "visibility": doc_visibility,
                                 },
                             )
                         )
 
                     await qc.upsert(collection_name=versioned_collection, points=points)
                     total_indexed_chunks += len(points)
-                    await record_document(filename, len(points), status="indexed")
+                    await record_document(
+                        filename,
+                        len(points),
+                        status="indexed",
+                        is_approved=1 if doc_approved else 0,
+                        visibility=doc_visibility,
+                    )
                     logger.info(f"[Blue-Green] Indexed {len(points)} chunks for {filename} in {versioned_collection}")
 
             except Exception as file_err:
@@ -218,6 +250,8 @@ async def execute_blue_green_reindex(target_prov: str, target_dim: int, target_m
         except Exception as swap_err:
             logger.warning(f"[Blue-Green] Alias swap notification: {swap_err}. Points remain available in {versioned_collection}.")
 
+        bump_kb_acl_version()
+
         # 5. Persist updated embedding settings in .env
         write_env_safely({
             "EMBEDDING_MODEL": target_model,
@@ -236,10 +270,16 @@ async def execute_blue_green_reindex(target_prov: str, target_dim: int, target_m
         _REINDEX_STATE["status"] = "failed"
         _REINDEX_STATE["error_message"] = str(e)
         _REINDEX_STATE["finished_at"] = time.time()
+    finally:
+        reset_telemetry_context(tel_token)
 
 
 @router.post("/reindex", status_code=status.HTTP_202_ACCEPTED)
-async def trigger_reindex(payload: ReindexRequest, background_tasks: BackgroundTasks):
+async def trigger_reindex(
+    payload: ReindexRequest,
+    background_tasks: BackgroundTasks,
+    current_user: AuthenticatedUser = Depends(require_admin),
+):
     """
     Triggers a Blue-Green zero-downtime re-indexing of all documents from data/knowledge_base/
     into a newly versioned Qdrant collection, swapping the active alias only upon 100% completion.
@@ -257,7 +297,7 @@ async def trigger_reindex(payload: ReindexRequest, background_tasks: BackgroundT
         payload.target_provider or getattr(settings, "EMBEDDING_PROVIDER", "local")
     )
 
-    background_tasks.add_task(execute_blue_green_reindex, target_prov, target_dim, target_model)
+    background_tasks.add_task(execute_blue_green_reindex, target_prov, target_dim, target_model, current_user.id)
 
     return {
         "status": "queued",

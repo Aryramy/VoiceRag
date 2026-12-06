@@ -1,6 +1,7 @@
 import os
 import re
 import math
+import time
 import uuid
 import inspect
 import asyncio
@@ -20,6 +21,11 @@ from qdrant_client.models import (
     FusionQuery,
     Fusion,
     Modifier,
+    Filter,
+    FieldCondition,
+    MatchValue,
+    MatchAny,
+    PayloadSchemaType,
 )
 from fastembed import SparseTextEmbedding
 
@@ -205,12 +211,39 @@ class OfflineRAGPipeline:
         }
 
         timeout_cfg = httpx.Timeout(connect=5.0, read=120.0, write=10.0, pool=5.0)
+        t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=timeout_cfg, follow_redirects=False, trust_env=False) as client:
             resp = await client.post(embed_url, json=payload)
             if resp.status_code != 200:
                 err_text = resp.text
                 raise RuntimeError(f"Ollama embed call failed ({resp.status_code}): {err_text}")
             data = resp.json()
+            latency_ms = (time.perf_counter() - t0) * 1000
+
+            if raw_texts != ["dimension probe"]:
+                try:
+                    from app.core.database import get_telemetry_context, record_usage_background
+                    ctx = get_telemetry_context()
+                    prompt_eval_count = int(data.get("prompt_eval_count") or 0)
+                    est_tokens = prompt_eval_count if prompt_eval_count > 0 else sum(
+                        max(1, len(t) // 4) for t in input_texts
+                    )
+                    record_usage_background(
+                        request_id=str(uuid.uuid4()),
+                        session_id=ctx.get("session_id"),
+                        user_id=ctx.get("user_id"),
+                        channel=ctx.get("channel") or ("text" if is_query else "ingestion"),
+                        capability="embedding",
+                        operation="kb_embed_query" if is_query else "kb_embed_ingest",
+                        provider="local",
+                        model_id=cfg.embed_model,
+                        input_tokens=est_tokens,
+                        usage_source="provider_exact" if prompt_eval_count > 0 else "estimated_chars",
+                        latency_ms=latency_ms,
+                        status="success",
+                    )
+                except Exception as tel_err:
+                    logger.warning(f"[Telemetry] OfflineRAG embed telemetry failed: {tel_err}")
 
             if "embeddings" in data:
                 return data["embeddings"]
@@ -247,6 +280,20 @@ class OfflineRAGPipeline:
                 vectors_config={"dense": VectorParams(size=embed_dim, distance=Distance.COSINE)},
                 sparse_vectors_config={"bm25": SparseVectorParams(modifier=Modifier.IDF)},
             )
+        for idx_field, idx_schema in (
+            ("visibility", PayloadSchemaType.KEYWORD),
+            ("is_approved", PayloadSchemaType.BOOL),
+            ("doc_title", PayloadSchemaType.KEYWORD),
+        ):
+            try:
+                await self._call_qdrant(
+                    "create_payload_index",
+                    collection_name=collection_name,
+                    field_name=idx_field,
+                    field_schema=idx_schema,
+                )
+            except Exception:
+                pass
         return collection_name
 
     async def index_document(
@@ -254,7 +301,8 @@ class OfflineRAGPipeline:
         cfg: OfflineRAGConfig,
         text: str,
         doc_title: str,
-        section_title: str = "General"
+        section_title: str = "General",
+        visibility: str = "admin_only",
     ) -> Dict[str, Any]:
         """
         Chunks text, computes dense embeddings and BM25 sparse vectors, builds PointStructs,
@@ -280,6 +328,7 @@ class OfflineRAGPipeline:
 
         sparse_embeddings = await asyncio.to_thread(_compute_bm25_batch, chunk_texts)
 
+        vis_val = visibility if visibility in ("public", "admin_only") else "admin_only"
         # 3. Assemble PointStruct list
         points: List[PointStruct] = []
         for c, dense_vec, sparse_emb in zip(chunks, dense_vectors, sparse_embeddings):
@@ -301,13 +350,20 @@ class OfflineRAGPipeline:
                     "text": c["text"],
                     "body": c.get("body", ""),
                     "chunk_index": c.get("chunk_index", 0),
+                    "is_approved": True,
+                    "visibility": vis_val,
                 }
             )
             points.append(pt)
 
         # 4. Upsert points into Qdrant
         await self._call_qdrant("upsert", collection_name=coll_name, points=points)
-        logger.info(f"[OfflineRAG] Upserted {len(points)} chunks into '{coll_name}' for '{doc_title}'")
+        try:
+            from app.core.database import record_document
+            await record_document(doc_title, len(points), status="indexed", is_approved=1, visibility=vis_val)
+        except Exception:
+            pass
+        logger.info(f"[OfflineRAG] Upserted {len(points)} chunks into '{coll_name}' for '{doc_title}' (visibility={vis_val})")
 
         return {
             "success": True,
@@ -318,12 +374,24 @@ class OfflineRAGPipeline:
     async def retrieve(
         self,
         cfg: OfflineRAGConfig,
-        query: str
+        query: str,
+        user_role: str = "user",
+        allowed_visibilities: Optional[Tuple[str, ...]] = None,
     ) -> List[RetrievedChunk]:
         """
-        Executes hybrid dense + BM25 search fused with RRF, followed by optional
-        CrossEncoder reranking and threshold gating.
+        Executes hybrid dense + BM25 search fused with RRF and pre-retrieval visibility filter,
+        followed by authoritative metadata verification and optional CrossEncoder reranking.
         """
+        from app.auth.acl import allowed_visibilities_for_role
+        role_scope = allowed_visibilities_for_role(user_role)
+        eff_visibilities = (
+            tuple(v for v in allowed_visibilities if v in role_scope)
+            if allowed_visibilities is not None
+            else role_scope
+        )
+        if not eff_visibilities:
+            return []
+
         coll_name = await self._ensure_collection(cfg)
 
         # 1. Compute query dense embedding
@@ -345,15 +413,23 @@ class OfflineRAGPipeline:
             values=[float(v) for v in sparse_emb.values],
         )
 
-        # 3. Hybrid Qdrant search with RRF fusion
+        # 3. Hybrid Qdrant search with RRF fusion and pre-retrieval authorization filter
+        auth_filter = Filter(
+            must=[
+                FieldCondition(key="is_approved", match=MatchValue(value=True)),
+                FieldCondition(key="visibility", match=MatchAny(any=list(eff_visibilities))),
+            ]
+        )
         prefetch_dense = Prefetch(
             query=dense_query_vec,
             using="dense",
+            filter=auth_filter,
             limit=cfg.prefetch_limit,
         )
         prefetch_bm25 = Prefetch(
             query=sparse_query_vec,
             using="bm25",
+            filter=auth_filter,
             limit=cfg.prefetch_limit,
         )
 
@@ -362,11 +438,29 @@ class OfflineRAGPipeline:
             collection_name=coll_name,
             prefetch=[prefetch_dense, prefetch_bm25],
             query=FusionQuery(fusion=Fusion.RRF),
+            query_filter=auth_filter,
             limit=cfg.fusion_limit,
             with_payload=True,
         )
 
-        points = getattr(query_resp, "points", query_resp)
+        raw_points = getattr(query_resp, "points", query_resp)
+        if not raw_points:
+            return []
+
+        # Authoritative post-retrieval verification before reranking
+        from app.core.database import get_documents_auth_map
+        doc_titles = [str((pt.payload or {}).get("doc_title") or "").strip() for pt in raw_points]
+        auth_map = await get_documents_auth_map(doc_titles)
+        points = []
+        for pt in raw_points:
+            pl = pt.payload or {}
+            if pl.get("is_approved") is not True or pl.get("visibility") not in eff_visibilities:
+                continue
+            dt = str(pl.get("doc_title") or "").strip()
+            row = auth_map.get(dt)
+            if row is None or int(row.get("is_approved", 0) or 0) != 1 or row.get("visibility") not in eff_visibilities:
+                continue
+            points.append(pt)
         if not points:
             return []
 
@@ -374,8 +468,30 @@ class OfflineRAGPipeline:
         if cfg.rerank_enabled and cfg.rerank_model:
             pairs = [(query, pt.payload.get("text", "")) for pt in points]
             try:
+                t_rerank0 = time.perf_counter()
                 encoder = self._get_reranker(cfg.rerank_model, cfg.offline_only)
                 logits = await asyncio.to_thread(encoder.predict, pairs)
+                rerank_ms = (time.perf_counter() - t_rerank0) * 1000
+                try:
+                    from app.core.database import get_telemetry_context, record_usage_background
+                    ctx = get_telemetry_context()
+                    rerank_tokens = sum(max(1, (len(q) + len(d)) // 4) for q, d in pairs)
+                    record_usage_background(
+                        request_id=str(uuid.uuid4()),
+                        session_id=ctx.get("session_id"),
+                        user_id=ctx.get("user_id"),
+                        channel=ctx.get("channel") or "text",
+                        capability="rerank",
+                        operation="rerank",
+                        provider="local",
+                        model_id=cfg.rerank_model,
+                        input_tokens=rerank_tokens,
+                        usage_source="estimated_chars",
+                        latency_ms=rerank_ms,
+                        status="success",
+                    )
+                except Exception as tel_err:
+                    logger.warning(f"[Telemetry] OfflineRAG rerank telemetry failed: {tel_err}")
 
                 scored_candidates: List[Tuple[float, Any]] = []
                 for pt, logit in zip(points, logits):
@@ -415,14 +531,15 @@ class OfflineRAGPipeline:
     async def stream_answer(
         self,
         cfg: OfflineRAGConfig,
-        query: str
+        query: str,
+        user_role: str = "user",
     ) -> AsyncGenerator[str, None]:
         """
         Retrieves grounded chunks for query and streams LLM answer.
         CRITICAL RULE: If 0 chunks return / survive threshold, immediately yields refusal
         and returns immediately without calling LLM.
         """
-        chunks = await self.retrieve(cfg, query)
+        chunks = await self.retrieve(cfg, query, user_role=user_role)
 
         # Critical short-circuit rule
         if not chunks:

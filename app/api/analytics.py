@@ -1,6 +1,7 @@
 import logging
 from typing import Dict, Any, List, Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from app.auth.dependencies import require_admin
 from app.core.database import (
     get_analytics_overview,
     get_analytics_conversations,
@@ -9,7 +10,7 @@ from app.core.database import (
 )
 
 logger = logging.getLogger("analytics_api")
-router = APIRouter(prefix="/api/analytics", tags=["analytics"])
+router = APIRouter(prefix="/api/analytics", tags=["analytics"], dependencies=[Depends(require_admin)])
 
 
 @router.get("/overview")

@@ -1,6 +1,7 @@
 from typing import Literal
 from app.core.state import AgenticVoiceState
 
+
 def route_after_query_analysis(state: AgenticVoiceState) -> Literal["retrieve", "generate_answer"]:
     """Conditional router: Directs flow to vector retrieval or short-circuits directly to response generation."""
     needs_retrieval = state.get("needs_retrieval", True)
@@ -9,8 +10,9 @@ def route_after_query_analysis(state: AgenticVoiceState) -> Literal["retrieve", 
         return "generate_answer"
     return "retrieve"
 
-def route_after_retrieval(state: AgenticVoiceState) -> str:
-    """Conditional router: Directs flow to answer generation or strict fallback."""
+
+def route_after_retrieval(state: AgenticVoiceState) -> Literal["generate_answer", "abstain"]:
+    """Conditional router: Enforces zero-LLM deterministic abstention when 0 authorized chunks survive."""
     if not state.get("is_context_relevant", False):
-        return "generate_answer"
+        return "abstain"
     return "generate_answer"
