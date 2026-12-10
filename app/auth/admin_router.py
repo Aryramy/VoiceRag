@@ -29,6 +29,10 @@ from app.auth.schemas import (
     InviteSummaryResponse,
     UserSummaryResponse,
     UserUpdateRequest,
+    UserQuotaConfigInput,
+    UserQuotaEvaluationResponse,
+    UserQuotaResetRequest,
+    UserQuotaTopupRequest,
 )
 from app.auth.sessions import revoke_all_user_sessions
 from app.core.database import delete_user_conversations
@@ -70,9 +74,12 @@ def _verify_elevated_admin_confirmation(
 
 
 @router.get("/users", response_model=List[UserSummaryResponse])
-def list_users(db: Session = Depends(get_auth_db)) -> List[UserSummaryResponse]:
-    """List registered accounts without exposing password hashes or secrets."""
+async def list_users(db: Session = Depends(get_auth_db)) -> List[UserSummaryResponse]:
+    """List registered accounts with live quota evaluations without exposing secrets."""
+    from app.core.quotas import evaluate_all_users_quotas
+
     users = db.query(User).order_by(User.created_at.desc()).all()
+    quota_map = await evaluate_all_users_quotas([u.id for u in users])
     return [
         UserSummaryResponse(
             id=u.id,
@@ -83,9 +90,102 @@ def list_users(db: Session = Depends(get_auth_db)) -> List[UserSummaryResponse]:
             token_version=u.token_version,
             created_at=u.created_at,
             last_login_at=u.last_login_at,
+            quota=UserQuotaEvaluationResponse(**quota_map[u.id]) if u.id in quota_map else None,
         )
         for u in users
     ]
+
+
+@router.get("/users/{user_id}/quota", response_model=UserQuotaEvaluationResponse)
+async def get_user_quota_admin(
+    user_id: str,
+    db: Session = Depends(get_auth_db),
+) -> UserQuotaEvaluationResponse:
+    """Return a user's current quota configuration and live period usage."""
+    target = db.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    from app.core.quotas import evaluate_user_quota
+
+    ev = await evaluate_user_quota(user_id, fresh=True)
+    return UserQuotaEvaluationResponse(**ev)
+
+
+@router.put("/users/{user_id}/quota", response_model=UserQuotaEvaluationResponse)
+async def put_user_quota_admin(
+    user_id: str,
+    req: UserQuotaConfigInput,
+    request: Request,
+    admin_user: AuthenticatedUser = Depends(require_admin),
+    db: Session = Depends(get_auth_db),
+) -> UserQuotaEvaluationResponse:
+    """Create or update a user's quota policy; clears stale bonuses on quota_mode change."""
+    from app.core.quotas import evaluate_user_quota, upsert_user_quota
+
+    _, bonus_cleared = upsert_user_quota(
+        db,
+        user_id=user_id,
+        quota_mode=req.quota_mode,
+        max_spend_usd=req.max_spend_usd,
+        max_tokens=req.max_tokens,
+        enforcement_mode=req.enforcement_mode,
+        warning_threshold_pct=req.warning_threshold_pct,
+        count_local_tokens=req.count_local_tokens,
+        is_paused=req.is_paused,
+        actor_email=admin_user.email,
+        actor_user_id=admin_user.id,
+        request_id=request.headers.get("X-Request-ID"),
+    )
+    ev = await evaluate_user_quota(user_id, fresh=True)
+    ev["bonus_cleared"] = bonus_cleared
+    return UserQuotaEvaluationResponse(**ev)
+
+
+@router.post("/users/{user_id}/quota/topup", response_model=UserQuotaEvaluationResponse)
+async def post_user_quota_topup(
+    user_id: str,
+    req: UserQuotaTopupRequest,
+    request: Request,
+    admin_user: AuthenticatedUser = Depends(require_admin),
+    db: Session = Depends(get_auth_db),
+) -> UserQuotaEvaluationResponse:
+    """Grant one-off Spend USD and/or Token top-up credits scoped cleanly to the current period."""
+    from app.core.quotas import apply_quota_topup, evaluate_user_quota
+
+    apply_quota_topup(
+        db,
+        user_id=user_id,
+        add_spend_usd=req.add_spend_usd,
+        add_tokens=req.add_tokens,
+        actor_email=admin_user.email,
+        actor_user_id=admin_user.id,
+        request_id=request.headers.get("X-Request-ID"),
+    )
+    ev = await evaluate_user_quota(user_id, fresh=True)
+    return UserQuotaEvaluationResponse(**ev)
+
+
+@router.post("/users/{user_id}/quota/reset", response_model=UserQuotaEvaluationResponse)
+async def post_user_quota_reset(
+    user_id: str,
+    request: Request,
+    req: Optional[UserQuotaResetRequest] = None,
+    admin_user: AuthenticatedUser = Depends(require_admin),
+    db: Session = Depends(get_auth_db),
+) -> UserQuotaEvaluationResponse:
+    """Non-destructively advance period_reset_at without deleting api_usage_records."""
+    from app.core.quotas import evaluate_user_quota, reset_user_quota_window
+
+    reset_user_quota_window(
+        db,
+        user_id=user_id,
+        clear_bonus=bool(req.clear_bonus) if req else False,
+        actor_email=admin_user.email,
+        actor_user_id=admin_user.id,
+        request_id=request.headers.get("X-Request-ID"),
+    )
+    ev = await evaluate_user_quota(user_id, fresh=True)
+    return UserQuotaEvaluationResponse(**ev)
 
 
 @router.patch("/users/{user_id}", response_model=UserSummaryResponse)
@@ -274,6 +374,7 @@ def create_user_invitation(
         assigned_role=req.assigned_role,
         invited_by_user=admin_user,
         request_id=request.headers.get("X-Request-ID"),
+        initial_quota=req.initial_quota.model_dump() if req.initial_quota is not None else None,
     )
     return InviteCreateResponse(
         id=inv.id,

@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import "@livekit/components-styles";
 import "./globals.css";
 import { AuthProvider } from "@/context/AuthContext";
+import { BrandingProvider } from "@/context/BrandingContext";
 
 export const metadata: Metadata = {
   title: "VoiceRag — Enterprise Knowledge Intelligence",
@@ -37,7 +38,9 @@ export default function RootLayout({
         />
       </head>
       <body className="min-h-screen bg-canvas text-content-primary antialiased selection:bg-accent-subtle selection:text-accent">
-        <AuthProvider>{children}</AuthProvider>
+        <BrandingProvider>
+          <AuthProvider>{children}</AuthProvider>
+        </BrandingProvider>
       </body>
     </html>
   );

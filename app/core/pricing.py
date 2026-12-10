@@ -173,6 +173,49 @@ PRICING_CATALOG: Dict[str, Dict[str, Any]] = {
             "audio_input_per_million": 2.10,
             "audio_output_per_million": 8.50,
         },
+        # Gemini 4 / Omni catalog preview tiers (honestly flagged estimated until finalized GA card)
+        "gemini-4-argon": {
+            "provider": "gemini",
+            "service_type": "llm",
+            "text_input_per_million": 0.15,
+            "text_output_per_million": 0.60,
+            "is_estimated": True,
+        },
+        "gemini-4-carbon": {
+            "provider": "gemini",
+            "service_type": "llm",
+            "text_input_per_million": 0.30,
+            "text_output_per_million": 2.50,
+            "is_estimated": True,
+        },
+        "gemini-4-hydrogen": {
+            "provider": "gemini",
+            "service_type": "llm",
+            "text_input_per_million": 0.075,
+            "text_output_per_million": 0.30,
+            "is_estimated": True,
+        },
+        "gemini-4-neon": {
+            "provider": "gemini",
+            "service_type": "llm",
+            "text_input_per_million": 0.50,
+            "text_output_per_million": 2.00,
+            "is_estimated": True,
+        },
+        "gemini-omni-1.2-flash": {
+            "provider": "gemini",
+            "service_type": "llm",
+            "text_input_per_million": 0.30,
+            "text_output_per_million": 2.50,
+            "is_estimated": True,
+        },
+        "gemini-omni-flash-preview": {
+            "provider": "gemini",
+            "service_type": "llm",
+            "text_input_per_million": 0.30,
+            "text_output_per_million": 2.50,
+            "is_estimated": True,
+        },
         # Gemini STT / TTS / Embeddings
         "gemini-3.5-transcribe-live": {
             "provider": "gemini",
@@ -233,6 +276,27 @@ PRICING_CATALOG: Dict[str, Dict[str, Any]] = {
             "service_type": "llm",
             "text_input_per_million": 10.00,
             "text_output_per_million": 30.00,
+        },
+        # OpenAI Realtime Live API (GA gpt-realtime-2.1 family)
+        "gpt-realtime-2.1": {
+            "provider": "openai",
+            "service_type": "live_model",
+            "text_input_per_million": 4.00,
+            "text_output_per_million": 24.00,
+            "cached_input_per_million": 0.40,
+            "audio_input_per_million": 32.00,
+            "audio_output_per_million": 64.00,
+            "cached_audio_input_per_million": 3.20,
+        },
+        "gpt-realtime-2.1-mini": {
+            "provider": "openai",
+            "service_type": "live_model",
+            "text_input_per_million": 0.60,
+            "text_output_per_million": 2.40,
+            "cached_input_per_million": 0.06,
+            "audio_input_per_million": 10.00,
+            "audio_output_per_million": 20.00,
+            "cached_audio_input_per_million": 1.00,
         },
         "whisper-1": {
             "provider": "openai",
@@ -463,6 +527,8 @@ def calculate_cost_detailed(
     input_tokens: int = 0,
     output_tokens: int = 0,
     cached_tokens: int = 0,
+    cached_text_tokens: Optional[int] = None,
+    cached_audio_tokens: Optional[int] = None,
     thinking_tokens: int = 0,
     audio_input_tokens: int = 0,
     audio_output_tokens: int = 0,
@@ -545,14 +611,29 @@ def calculate_cost_detailed(
     cost = 0.0
     used_fallback_estimate = False
 
-    # 4. Text input tokens: subtract cached_tokens so cached input is never double-billed
-    billable_text_in = max(0, in_t - cached_t)
+    # 4. Text & Audio input tokens: separate cached text vs cached audio so neither is double-billed
+    if cached_text_tokens is not None or cached_audio_tokens is not None:
+        c_text_t = min(in_t, max(0, int(cached_text_tokens or 0)))
+        c_audio_t = min(aud_in_t, max(0, int(cached_audio_tokens or 0)))
+        # If total cached_tokens exceeds provided split, allocate remainder without exceeding inputs
+        remaining_cached = max(0, cached_t - (c_text_t + c_audio_t))
+        if remaining_cached > 0:
+            extra_text = min(max(0, in_t - c_text_t), remaining_cached)
+            c_text_t += extra_text
+            remaining_cached -= extra_text
+        if remaining_cached > 0:
+            c_audio_t += min(max(0, aud_in_t - c_audio_t), remaining_cached)
+    else:
+        c_text_t = min(in_t, cached_t)
+        c_audio_t = min(aud_in_t, max(0, cached_t - c_text_t))
+
+    billable_text_in = max(0, in_t - c_text_t)
     if billable_text_in > 0 and "text_input_per_million" in rates:
         cost += (billable_text_in / 1_000_000.0) * rates["text_input_per_million"]
 
-    if cached_t > 0:
+    if c_text_t > 0:
         cached_rate = rates.get("cached_input_per_million", rates.get("text_input_per_million", 0.0))
-        cost += (cached_t / 1_000_000.0) * cached_rate
+        cost += (c_text_t / 1_000_000.0) * cached_rate
 
     if out_t > 0 and "text_output_per_million" in rates:
         cost += (out_t / 1_000_000.0) * rates["text_output_per_million"]
@@ -561,9 +642,17 @@ def calculate_cost_detailed(
         think_rate = rates.get("thinking_per_million", rates.get("text_output_per_million", 0.0))
         cost += (think_t / 1_000_000.0) * think_rate
 
-    # 5. Audio token costs (Gemini Live / Gemini TTS)
-    if aud_in_t > 0 and "audio_input_per_million" in rates:
-        cost += (aud_in_t / 1_000_000.0) * rates["audio_input_per_million"]
+    # 5. Audio token costs (Gemini Live / OpenAI Realtime / Gemini TTS)
+    billable_audio_in = max(0, aud_in_t - c_audio_t)
+    if billable_audio_in > 0 and "audio_input_per_million" in rates:
+        cost += (billable_audio_in / 1_000_000.0) * rates["audio_input_per_million"]
+
+    if c_audio_t > 0:
+        cached_audio_rate = rates.get(
+            "cached_audio_input_per_million",
+            rates.get("cached_input_per_million", rates.get("audio_input_per_million", 0.0)),
+        )
+        cost += (c_audio_t / 1_000_000.0) * cached_audio_rate
 
     if aud_out_t > 0 and "audio_output_per_million" in rates:
         cost += (aud_out_t / 1_000_000.0) * rates["audio_output_per_million"]
@@ -584,7 +673,7 @@ def calculate_cost_detailed(
         elif "cost_per_1k_chars" in rates:
             cost += (chars / 1000.0) * rates["cost_per_1k_chars"]
 
-    is_est = used_fallback_estimate or (usage_source != "provider_exact")
+    is_est = used_fallback_estimate or bool(rates.get("is_estimated", False)) or (usage_source != "provider_exact")
     pricing_status = "estimated" if is_est else "exact"
 
     return {

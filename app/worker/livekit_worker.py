@@ -15,9 +15,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-load_dotenv()
+from app.config import (
+    settings,
+    resolve_tts_voice,
+    get_voice_display_name,
+    resolve_env_file_path,
+    resolve_config_version_path,
+)
 
-from app.config import settings, resolve_tts_voice, get_voice_display_name
+load_dotenv(resolve_env_file_path())
 from app.core.intents import (
     is_noise_or_phantom,
     get_noise_or_phantom_reason,
@@ -100,15 +106,15 @@ def _safe_perf_delta_ms(ref_ts: Optional[float], now_ts: Optional[float] = None,
 
 
 SEARCH_KB_TOOL_DESCRIPTION = (
-    "Search the enterprise knowledge base for company policies, SLAs, forms, email templates, "
-    "procedures, deadlines, requirements, fees, and internal documentation. Do NOT call this tool "
-    "for greetings, casual small talk, jokes, or general conversation.\n\n"
-    "QUERY CONSTRUCTION RULES:\n"
-    "1. Always preserve specific qualifiers from the user's question (language pair, word count, "
-    "form number, email template number, priority level, task vs project, Ramadan/holiday). "
-    "Example: pass 'Arabic to English translation 4500 words SLA' instead of collapsing to 'translation turnaround time'.\n"
-    "2. Include policy synonyms when phrasing queries: for 'emergency' include 'URGENT priority Direct Task'; "
-    "for 'reject' or 'rejected' include 'declined returned'; for turnaround/how long include 'SLA completion time business days'."
+    "Search the uploaded enterprise knowledge base for any factual or entity information: "
+    "people, patients, clients, staff, case or medical records, products, menus, prices, properties, "
+    "contracts, company policies, SLAs, forms, procedures, deadlines, fees, and internal documents.\n\n"
+    "MANDATORY TOOL-CALLING RULES:\n"
+    "1. ALWAYS call this tool BEFORE answering or asking for clarification whenever the user asks about "
+    "any person, entity, product, policy, rule, number, date, or factual topic—never say you need more context "
+    "before checking the knowledge base first.\n"
+    "2. Skip this tool ONLY for pure greetings, casual small talk, or jokes.\n"
+    "3. Always preserve exact names, entities, IDs, codes, dates, and specific qualifiers verbatim from the user's question."
 )
 
 
@@ -138,6 +144,38 @@ def _extract_chunk_section_and_page(raw_text: str) -> Tuple[str, str]:
     return section, page
 
 
+def maybe_upgrade_truncated_voice_query(
+    query: str,
+    last_user_transcript: str,
+    last_user_transcript_ts: float,
+    now_ts: Optional[float] = None,
+) -> Tuple[str, bool]:
+    """Upgrade a bare <=2-word voice tool query to the recent matching user transcript (<=15s)."""
+    q_clean = (query or "").strip()
+    t_clean = (last_user_transcript or "").strip()
+    if not q_clean or not t_clean or last_user_transcript_ts <= 0.0:
+        return q_clean, False
+    now = time.monotonic() if now_ts is None else now_ts
+    if (now - last_user_transcript_ts) > 15.0:
+        return q_clean, False
+    q_words = re.findall(r"[a-z0-9]+", q_clean.lower())
+    t_words = re.findall(r"[a-z0-9]+", t_clean.lower())
+    if len(q_words) > 2 or len(t_words) < 4:
+        return q_clean, False
+    stops = {
+        "what", "is", "are", "was", "were", "the", "a", "an", "of", "in", "on", "to",
+        "for", "from", "with", "by", "about", "tell", "me", "please", "can", "you",
+        "do", "does", "did", "has", "have", "had", "who", "where", "when", "why", "how",
+    }
+    q_non_stop = [w for w in q_words if w not in stops]
+    if not q_non_stop:
+        return q_clean, False
+    t_set = set(t_words)
+    if any(w in t_set for w in q_non_stop):
+        return t_clean, True
+    return q_clean, False
+
+
 async def retrieve_kb_tool_payload(
     query: str,
     timeout: float = 8.0,
@@ -162,14 +200,46 @@ async def retrieve_kb_tool_payload(
     )
     active_chunk_floor = settings.RERANKER_CHUNK_FLOOR if reranker_active else None
 
+    eff_primary = expanded_query
+    eff_queries: Optional[List[str]] = None
+    is_mocked_search = getattr(search_qdrant, "__module__", "") != "app.core.qdrant_client"
+    use_proxy = (os.environ.get("IS_WORKER") == "1" and os.environ.get("IS_FASTAPI_SERVER") != "1")
+    # Run decomposition in ONE place only: let /api/internal-search own it when proxying;
+    # run locally (1.0s cap, max 2 queries) only when executing in-process without HTTP proxy.
+    if not is_mocked_search and not use_proxy and eff_primary:
+        try:
+            from app.core.qdrant_client import should_decompose_voice_query
+            from app.graph.nodes import decompose_query_for_retrieval, is_literal_code_lookup
+
+            if not is_literal_code_lookup(eff_primary) and should_decompose_voice_query(eff_primary):
+                _, decomp_prim, decomp_qs = await decompose_query_for_retrieval(
+                    eff_primary,
+                    session_id="voice-worker",
+                    channel="voice_live",
+                    operation="query_rewrite",
+                    timeout_s=2.0,
+                    max_queries=2,
+                )
+                eff_primary = decomp_prim or eff_primary
+                eff_queries = decomp_qs or [eff_primary]
+        except Exception as decomp_exc:
+            logger.debug(f"[LiveVoice][RAG] Decomposition fallback to single query: {decomp_exc}")
+
+    search_kwargs: Dict[str, Any] = {
+        "query": eff_primary,
+        "primary_query": eff_primary,
+        "top_k": 6,
+        "min_score_threshold": active_threshold,
+        "chunk_floor": active_chunk_floor,
+        "user_role": user_role,
+        "is_local_llm": False,
+        "latency_profile": "voice",
+    }
+    if eff_queries is not None:
+        search_kwargs["queries"] = eff_queries
+
     docs, max_score = await asyncio.wait_for(
-        search_qdrant(
-            query=expanded_query,
-            top_k=6,
-            min_score_threshold=active_threshold,
-            chunk_floor=active_chunk_floor,
-            user_role=user_role,
-        ),
+        search_qdrant(**search_kwargs),
         timeout=timeout,
     )
     hits = docs if (docs and max_score >= active_threshold) else []
@@ -203,36 +273,27 @@ async def retrieve_kb_tool_payload(
         for d in distinct_hits
     ]
 
-    max_payload_chars = 6000
+    max_payload_chars = 9000
     max_chunk_chars = 1900
     summary_parts: List[str] = []
     total_chars = 0
     chunk_summaries: List[str] = []
 
     for d in distinct_hits:
-        src = str(d.get("source_file", "Knowledge Base"))
+        src = str(d.get("display_name") or d.get("source_file") or "Knowledge Base")
+        doc_ver = int(d.get("doc_version", 1) or 1)
+        loc = str(d.get("source_locator") or "").strip()
+        upd = str(d.get("effective_date") or "").strip() or "N/A"
         score = float(d.get("score", 0.0) or 0.0)
         chunk_idx = d.get("chunk_index")
         raw_text = str(d.get("text", ""))
         section, page = _extract_chunk_section_and_page(raw_text)
         normalized_txt = normalize_context_chunk(raw_text).strip()
-        normalized_txt = re.sub(
-            r"\|\s*PRC\s*\|\s*\n(\|[^|\n]*\|[^|\n]*\|)\s*Coordinator\s*\|",
-            r"|PRC Coordinator|\n\1|",
-            normalized_txt,
-        )
         if not normalized_txt:
             continue
 
-        header_parts = [src]
-        if chunk_idx is not None:
-            header_parts.append(f"chunk={chunk_idx}")
-        if section:
-            header_parts.append(f'section="{section}"')
-        if page:
-            header_parts.append(f"page={page}")
-        header_parts.append(f"score={score:.3f}")
-        header = "[" + " | ".join(header_parts) + "]"
+        loc_display = loc or (f"Page {page}" if page else (section or f"Chunk {chunk_idx}"))
+        header = f"[Source: {src} | v{doc_ver} | {loc_display} | Updated: {upd} | score={score:.3f}]"
 
         snippet = f"{header}\n{normalized_txt[:max_chunk_chars]}"
         separator_len = 2 if summary_parts else 0
@@ -393,8 +454,8 @@ class RomanizingSTTWrapper(stt.STT):
         self._capabilities = wrapped.capabilities
 
 
-CONFIG_VERSION_FILE = PROJECT_ROOT / ".config_version.json"
-ENV_FILE = PROJECT_ROOT / ".env"
+CONFIG_VERSION_FILE = Path(resolve_config_version_path())
+ENV_FILE = Path(resolve_env_file_path())
 
 
 class ConfigSyncManager:
@@ -412,6 +473,8 @@ class ConfigSyncManager:
         ctx: Optional[JobContext] = None,
         realtime_llm: Optional[Any] = None,
         agent_ref: Optional[List[Any]] = None,
+        live_adapter: Optional[Any] = None,
+        user_id: Optional[str] = None,
     ):
         self.session = session
         self.vad = vad
@@ -421,6 +484,9 @@ class ConfigSyncManager:
         self.ctx = ctx
         self.realtime_llm = realtime_llm
         self.agent_ref = agent_ref
+        self.live_adapter = live_adapter
+        self.user_id = user_id
+        self.has_emitted_audio = False
         self.turn_lock = asyncio.Lock()
         self.is_turn_in_progress = False
 
@@ -478,7 +544,7 @@ class ConfigSyncManager:
         try:
             # Reload fresh settings from .env with override=True
             from dotenv import load_dotenv, dotenv_values
-            env_path = PROJECT_ROOT / ".env"
+            env_path = Path(resolve_env_file_path())
             load_dotenv(env_path, override=True)
             env_vals = dotenv_values(env_path)
             for k, v in env_vals.items():
@@ -492,21 +558,41 @@ class ConfigSyncManager:
                             setattr(settings, k, v)
 
             if self.realtime_llm is not None:
-                # Native Gemini Live session: update voice/instructions dynamically without STT/TTS pipeline swap
-                live_voice = getattr(settings, "GEMINI_LIVE_VOICE", "Charon") or "Charon"
-                if hasattr(self.realtime_llm, "update_options"):
-                    self.realtime_llm.update_options(voice=live_voice)
+                # Native Live session: update voice (if supported / before first audio) & instructions dynamically
+                adapter = self.live_adapter
+                if adapter is not None:
+                    live_voice, voice_updated = adapter.apply_hot_reload(
+                        self.realtime_llm,
+                        has_emitted_audio=self.has_emitted_audio,
+                    )
+                    live_instructions = adapter.build_instructions()
+                    prov_label = "gemini-live" if adapter.engine_mode == "gemini_live" else "openai-realtime"
+                    live_model = adapter.resolve_model()
+                    vname = get_voice_display_name(adapter.provider_name, live_voice)
+                    if settings.effective_voice_engine_mode != adapter.engine_mode:
+                        logger.info(
+                            f"[ConfigSync] Voice engine mode changed ({adapter.engine_mode} -> "
+                            f"{settings.effective_voice_engine_mode}); engine switch takes effect on next session."
+                        )
+                else:
+                    live_voice = getattr(settings, "GEMINI_LIVE_VOICE", "Charon") or "Charon"
+                    voice_updated = True
+                    if hasattr(self.realtime_llm, "update_options"):
+                        self.realtime_llm.update_options(voice=live_voice)
+                    live_instructions = build_gemini_live_instructions()
+                    prov_label = "gemini-live"
+                    live_model = getattr(settings, "GEMINI_LIVE_MODEL", "gemini-3.8-live")
+                    vname = get_voice_display_name("gemini", live_voice)
+
                 if self.agent_ref and self.agent_ref[0] is not None and hasattr(self.agent_ref[0], "update_instructions"):
-                    await self.agent_ref[0].update_instructions(build_gemini_live_instructions())
+                    await self.agent_ref[0].update_instructions(live_instructions)
                 self.lkg_env = dict(os.environ)
                 self._last_applied_mtime = current_mtime
                 self.last_applied_version = max(current_version, self.last_applied_version + 1 if mtime_changed else current_version)
                 if self.ctx:
-                    live_model = getattr(settings, "GEMINI_LIVE_MODEL", "gemini-3.8-live")
-                    vname = get_voice_display_name("gemini", live_voice)
                     await publish_voice_metadata(
                         ctx=self.ctx,
-                        provider="gemini-live",
+                        provider=prov_label,
                         model=live_model,
                         lang="en",
                         req_voice=live_voice,
@@ -515,13 +601,14 @@ class ConfigSyncManager:
                         fallback_applied=False,
                     )
                 logger.info(
-                    f"[ConfigSync] Synchronized Gemini Live session to config version {self.last_applied_version} (voice={live_voice})."
+                    f"[ConfigSync] Synchronized {prov_label} session to config version {self.last_applied_version} "
+                    f"(voice={live_voice}, voice_updated={voice_updated})."
                 )
                 return
 
             # Standard mode: Re-instantiate candidate STT and TTS adapters in sandbox
             candidate_stt = create_stt_adapter(vad=self.vad)
-            candidate_tts = create_tts_adapter(session_id=self.session_id)
+            candidate_tts = create_tts_adapter(session_id=self.session_id, user_id=self.user_id)
 
             # Atomic swap into active LiveKit session
             if self.adapted_stt is not None:
@@ -615,7 +702,7 @@ def _reload_env_settings():
     """Reloads .env into os.environ and updates settings attributes so running worker reflects recent changes."""
     try:
         from dotenv import load_dotenv, dotenv_values
-        env_path = PROJECT_ROOT / ".env"
+        env_path = Path(resolve_env_file_path())
         if env_path.exists():
             load_dotenv(env_path, override=True)
             env_vals = dotenv_values(env_path)
@@ -650,6 +737,53 @@ def validate_worker_session(user_id: str, jti: str, token_version: int) -> Optio
     except Exception as exc:
         logger.warning(f"[LiveKitAuth] Session validation error: {exc}")
         return None
+
+
+async def _check_worker_quota(
+    user_id: Optional[str],
+    session_id: str,
+    channel: str,
+) -> Optional[Dict[str, Any]]:
+    """Query FastAPI internal quota RPC cleanly without touching voicerag_auth.db locks directly."""
+    if not user_id:
+        return None
+    try:
+        from app.auth.internal_service import INTERNAL_SERVICE_HEADER, get_internal_service_token
+        from app.core.qdrant_client import get_http_client
+
+        http_c = get_http_client()
+        res = await http_c.post(
+            "http://127.0.0.1:8000/api/internal-quota/check",
+            json={"user_id": user_id, "session_id": session_id, "channel": channel},
+            headers={INTERNAL_SERVICE_HEADER: get_internal_service_token()},
+            timeout=3.0,
+        )
+        if res.status_code == 200:
+            data = res.json()
+            return data.get("evaluation")
+    except Exception as exc:
+        logger.debug(f"[LiveKitQuota] Quota check RPC skipped: {exc}")
+    return None
+
+
+async def _publish_quota_event(
+    ctx: Optional[JobContext],
+    topic: str,
+    evaluation: Optional[Dict[str, Any]],
+) -> None:
+    """Broadcast lk.quota.warning / lk.quota.exceeded data message to room participants."""
+    if not ctx or not getattr(ctx, "room", None):
+        return
+    lp = getattr(ctx.room, "local_participant", None)
+    if lp is None or not hasattr(lp, "publish_data"):
+        return
+    try:
+        payload = json.dumps({"type": topic, "quota": evaluation or {}}).encode("utf-8")
+        res = lp.publish_data(payload, reliable=True, topic=topic)
+        if asyncio.iscoroutine(res):
+            await res
+    except Exception as exc:
+        logger.debug(f"[LiveKitQuota] Failed publishing {topic}: {exc}")
 
 
 @server.rtc_session()
@@ -782,15 +916,20 @@ async def entrypoint(ctx: JobContext):
         logger.info("[LiveKit][RPC] Registered RPC methods: set_input_mode, start_turn, end_turn, cancel_turn")
 
     # ------------------------------------------------------------------
-    # Branch A: Persistent Native Gemini Live (VOICE_MODE=gemini_live)
+    # Branch A: Provider-Agnostic Live Voice (gemini_live | openai_realtime)
     # ------------------------------------------------------------------
-    if settings.is_gemini_live_active:
-        live_model_id = (getattr(settings, "GEMINI_LIVE_MODEL", None) or "gemini-3.8-live").strip()
-        live_voice_id = (getattr(settings, "GEMINI_LIVE_VOICE", None) or "Charon").strip()
-        live_vname = get_voice_display_name("gemini", live_voice_id)
+    from app.voice.factory import VoiceEngineFactory
+    live_adapter = VoiceEngineFactory.get_live_adapter()
+    if live_adapter is not None and settings.is_live_voice_active:
+        live_engine_mode = live_adapter.engine_mode
+        live_provider_name = live_adapter.provider_name  # "gemini" | "openai"
+        live_meta_provider = "gemini-live" if live_engine_mode == "gemini_live" else "openai-realtime"
+        live_model_id = live_adapter.resolve_model()
+        live_voice_id = live_adapter.resolve_voice()
+        live_vname = get_voice_display_name(live_provider_name, live_voice_id)
         await publish_voice_metadata(
             ctx=ctx,
-            provider="gemini-live",
+            provider=live_meta_provider,
             model=live_model_id,
             lang="en",
             req_voice=live_voice_id,
@@ -800,9 +939,10 @@ async def entrypoint(ctx: JobContext):
             extra_attrs={"searching_kb": "false"},
         )
 
-        live_instructions = build_gemini_live_instructions()
-        install_realtime_thinking_hook()
-        realtime_llm = create_realtime_model(voice=live_voice_id, instructions=live_instructions)
+        live_instructions = live_adapter.build_instructions()
+        if live_engine_mode == "gemini_live":
+            install_realtime_thinking_hook()
+        realtime_llm = live_adapter.create_realtime_model(voice=live_voice_id, instructions=live_instructions)
 
         # Native RealtimeModel session: NO Silero VAD, NO GeminiSTT, NO GeminiLiveTTSAdapter
         session = AgentSession(llm=realtime_llm)
@@ -844,12 +984,12 @@ async def entrypoint(ctx: JobContext):
             description=SEARCH_KB_TOOL_DESCRIPTION,
         )
         async def search_knowledge_base(query: str) -> str:
-            """Search the enterprise knowledge base with high-recall, qualifier-preserving queries.
+            """Search the uploaded knowledge base for factual, policy, document, or entity records.
 
             Args:
-                query: Rich search query preserving all specific user qualifiers (e.g., Arabic to English,
-                    4500 words, 974 form, Email 6, Ramadan) plus policy synonyms such as 'URGENT priority
-                    Direct Task' for emergencies or 'declined returned' for rejections.
+                query: Full search query combining BOTH the entity/subject and the specific
+                    question/topic asked (e.g. "<entity> <specific topic asked>"), preserving
+                    exact names, IDs, dates, and qualifiers verbatim. NEVER pass a bare single word.
             """
             t_tool0 = time.perf_counter()
             speech_ref = turn_perf_state["user_speech_end_ts"]
@@ -860,36 +1000,55 @@ async def entrypoint(ctx: JobContext):
             asyncio.create_task(update_agent_state("thinking", searching_kb=True))
 
             hit_count = 0
+            tool_status = "error"
+            tool_max_score = 0.0
             tool_used_in_turn[0] = True
             _tel_tok = set_telemetry_context(
                 session_id=session_id,
                 user_id=bound_user_id,
                 channel="voice_live",
             )
+            effective_query, upgraded_from_transcript = maybe_upgrade_truncated_voice_query(
+                query,
+                str(turn_perf_state.get("last_user_transcript") or ""),
+                float(turn_perf_state.get("last_user_transcript_ts") or 0.0),
+            )
             try:
                 payload, formatted_cites, hit_count = await retrieve_kb_tool_payload(
-                    query,
-                    timeout=8.0,
+                    effective_query,
+                    timeout=10.0,
                     user_role=bound_role,
                 )
+                tool_scores = [float(m) for m in re.findall(r"score=([0-9]+(?:\.[0-9]+)?)", payload or "")]
+                tool_max_score = max(tool_scores) if tool_scores else 0.0
+                tool_status = "success" if hit_count > 0 else "zero_hits"
             except asyncio.TimeoutError:
+                tool_status = "timeout"
                 logger.warning(f"[GeminiLive][RAG] search_knowledge_base timed out after 8.0s for '{query}'")
                 pending_citations_ref[0] = []
                 return "Knowledge base search timed out. Let the user know you could not reach the documents right now."
             except asyncio.CancelledError:
+                tool_status = "cancelled"
                 logger.info(f"[GeminiLive][RAG] search_knowledge_base cancelled on barge-in for '{query}'")
                 asyncio.create_task(update_agent_state(current_agent_state, searching_kb=False))
                 raise
             except Exception as exc:
+                tool_status = "error"
                 logger.warning(f"[GeminiLive][RAG] search_knowledge_base failed: {exc}")
                 pending_citations_ref[0] = []
                 return "Knowledge base lookup encountered a temporary error. Apologize briefly and ask the user to try again."
             finally:
                 reset_telemetry_context(_tel_tok)
                 t_tool1 = time.perf_counter()
+                tool_latency_ms = (t_tool1 - t_tool0) * 1000
+                logger.info(
+                    f"[VoiceTool][KB] query='{effective_query}' upgraded_from_transcript={upgraded_from_transcript} "
+                    f"hits_count={hit_count} max_score={tool_max_score:.3f} "
+                    f"latency_ms={tool_latency_ms:.1f} status={tool_status}"
+                )
                 logger.info(
                     f"[PERF] tool_response_sent name=search_knowledge_base "
-                    f"tool_ms={(t_tool1 - t_tool0)*1000:.2f} "
+                    f"tool_ms={tool_latency_ms:.2f} "
                     f"delta_ms={_safe_perf_delta_ms(speech_ref, t_tool1):.2f} hits={hit_count}"
                 )
                 asyncio.create_task(update_agent_state(current_agent_state, searching_kb=False))
@@ -914,6 +1073,7 @@ async def entrypoint(ctx: JobContext):
             ctx=ctx,
             realtime_llm=realtime_llm,
             agent_ref=agent_ref,
+            live_adapter=live_adapter,
         )
 
         @session.on("user_state_changed")
@@ -924,31 +1084,35 @@ async def entrypoint(ctx: JobContext):
                 turn_perf_state["user_speech_end_ts"] = None
             elif old_st == "speaking" and new_st == "listening":
                 turn_perf_state["user_speech_end_ts"] = time.perf_counter()
-                logger.info("[PERF] user_speech_end mode=gemini_live delta_ms=0.00")
+                logger.info(f"[PERF] user_speech_end mode={live_engine_mode} delta_ms=0.00")
 
         @session.on("user_input_transcribed")
         def on_live_user_speech(ev: UserInputTranscribedEvent):
+            if getattr(ev, "transcript", None) and str(ev.transcript).strip():
+                turn_perf_state["last_user_transcript"] = str(ev.transcript).strip()
+                turn_perf_state["last_user_transcript_ts"] = time.monotonic()
             if ev.is_final and turn_perf_state["user_speech_end_ts"] is None:
                 turn_perf_state["user_speech_end_ts"] = time.perf_counter()
-                logger.info("[PERF] user_speech_end source=transcript_final mode=gemini_live delta_ms=0.00")
-            logger.info(f"[LiveKit Speech Event][Live] is_final={ev.is_final}, transcript='{ev.transcript}'")
+                logger.info(f"[PERF] user_speech_end source=transcript_final mode={live_engine_mode} delta_ms=0.00")
+            logger.info(f"[LiveKit Speech Event][Live:{live_engine_mode}] is_final={ev.is_final}, transcript='{ev.transcript}'")
 
         @session.on("speech_created")
         def on_live_speech_created(ev):
             delta = _safe_perf_delta_ms(turn_perf_state["user_speech_end_ts"])
             logger.info(
                 f"[PERF] first_model_audio_chunk_received source={getattr(ev, 'source', 'realtime')} "
-                f"delta_ms={delta:.2f} mode=gemini_live model={live_model_id}"
+                f"delta_ms={delta:.2f} mode={live_engine_mode} model={live_model_id}"
             )
 
         @session.on("agent_state_changed")
         def on_live_agent_state(ev):
             new_st = str(getattr(ev, "new_state", "idle") or "idle")
             if new_st == "speaking":
+                sync_manager.has_emitted_audio = True
                 delta = _safe_perf_delta_ms(turn_perf_state["user_speech_end_ts"])
                 turn_perf_state["user_speech_end_ts"] = None
                 logger.info(
-                    f"[PERF] playback_started delta_ms={delta:.2f} mode=gemini_live model={live_model_id}"
+                    f"[PERF] playback_started delta_ms={delta:.2f} mode={live_engine_mode} model={live_model_id}"
                 )
                 asyncio.create_task(update_agent_state("speaking", searching_kb=False))
             elif new_st == "idle":
@@ -972,6 +1136,10 @@ async def entrypoint(ctx: JobContext):
             if not text_val:
                 return
             if role == "user":
+                turn_perf_state["last_user_transcript"] = text_val
+                turn_perf_state["last_user_transcript_ts"] = time.monotonic()
+                return
+            if role == "user":
                 persist_queue.put_nowait(("user", text_val, "[]"))
             elif role == "assistant":
                 cites = pending_citations_ref[0]
@@ -991,6 +1159,9 @@ async def entrypoint(ctx: JobContext):
                 text_in = int(getattr(in_details, "text_tokens", 0) or 0) if in_details else 0
                 audio_in = int(getattr(in_details, "audio_tokens", 0) or 0) if in_details else 0
                 cached_in = int(getattr(in_details, "cached_tokens", 0) or 0) if in_details else 0
+                cached_details = getattr(in_details, "cached_tokens_details", None) if in_details else None
+                cached_text_in = int(getattr(cached_details, "text_tokens", 0) or 0) if cached_details else None
+                cached_audio_in = int(getattr(cached_details, "audio_tokens", 0) or 0) if cached_details else None
                 if text_in == 0 and raw_in > audio_in:
                     text_in = max(0, raw_in - audio_in)
 
@@ -999,7 +1170,11 @@ async def entrypoint(ctx: JobContext):
                 if text_out == 0 and raw_out > audio_out:
                     text_out = max(0, raw_out - audio_out)
 
-                thinking_t = pop_realtime_thinking_tokens(str(req_id))
+                thinking_t = (
+                    pop_realtime_thinking_tokens(str(req_id))
+                    if live_engine_mode == "gemini_live"
+                    else 0
+                )
                 duration_s = float(getattr(m, "duration", 0.0) or 0.0)
                 op = "live_tool_call" if tool_used_in_turn[0] else "live_audio_turn"
                 tool_used_in_turn[0] = False
@@ -1014,11 +1189,13 @@ async def entrypoint(ctx: JobContext):
                     channel="voice_live",
                     capability="live_model",
                     operation=op,
-                    provider="gemini",
+                    provider=live_provider_name,
                     model_id=live_model_id,
                     input_tokens=text_in,
                     output_tokens=text_out,
                     cached_tokens=cached_in,
+                    cached_text_tokens=cached_text_in,
+                    cached_audio_tokens=cached_audio_in,
                     thinking_tokens=thinking_t,
                     audio_input_tokens=audio_in,
                     audio_output_tokens=audio_out,
@@ -1028,21 +1205,69 @@ async def entrypoint(ctx: JobContext):
                     metadata_json={
                         "total_tokens": int(getattr(m, "total_tokens", 0) or 0),
                         "thinking_tokens": thinking_t,
+                        "cached_text_tokens": cached_text_in,
+                        "cached_audio_tokens": cached_audio_in,
+                        "live_engine": live_engine_mode,
                     },
                 )
+                if bound_user_id:
+                    asyncio.create_task(_enforce_live_quota_post_turn())
             except Exception as m_err:
-                logger.warning(f"[GeminiLive][Telemetry] Failed processing live metrics: {m_err}")
+                logger.warning(f"[{live_meta_provider}][Telemetry] Failed processing live metrics: {m_err}")
+
+        live_quota_warned = [False]
+        live_quota_closing = [False]
+
+        async def _enforce_live_quota_post_turn() -> None:
+            if not bound_user_id or live_quota_closing[0]:
+                return
+            await asyncio.sleep(0.15)  # allow async usage commit to settle in WAL
+            q_eval = await _check_worker_quota(bound_user_id, session_id, "voice_live")
+            if not q_eval:
+                return
+            q_status = q_eval.get("status")
+            if q_status in ("warning", "exceeded_soft") and not live_quota_warned[0]:
+                live_quota_warned[0] = True
+                await _publish_quota_event(ctx, "lk.quota.warning", q_eval)
+            elif q_status in ("blocked", "paused") and not live_quota_closing[0]:
+                live_quota_closing[0] = True
+                logger.warning(f"[LiveKitQuota] Live session limit reached for user={bound_user_id}; disconnecting cleanly.")
+                await _publish_quota_event(ctx, "lk.quota.exceeded", q_eval)
+                try:
+                    if hasattr(session, "generate_reply"):
+                        h = session.generate_reply(
+                            instructions="Briefly inform the user in one polite sentence that their usage quota has been reached and the voice call must end now."
+                        )
+                        if asyncio.iscoroutine(h):
+                            await asyncio.wait_for(h, timeout=2.5)
+                except Exception:
+                    pass
+                await asyncio.sleep(1.5)
+                asyncio.create_task(_cleanup_and_shutdown("quota_exceeded"))
 
         await session.start(room=ctx.room, agent=agent)
+
+        session_start_mono = time.monotonic()
+        session_limit_warned = [False]
 
         async def idle_live_config_watcher():
             while True:
                 await asyncio.sleep(2.0)
                 if bound_user_id and bound_jti and bound_token_version is not None:
                     if validate_worker_session(bound_user_id, bound_jti, bound_token_version) is None:
-                        logger.warning(f"[LiveKitAuth] Active GeminiLive session revoked for user={bound_user_id}")
+                        logger.warning(f"[LiveKitAuth] Active {live_meta_provider} session revoked for user={bound_user_id}")
                         asyncio.create_task(_cleanup_and_shutdown("session_revoked"))
                         return
+                if (
+                    live_adapter.max_session_seconds
+                    and not session_limit_warned[0]
+                    and (time.monotonic() - session_start_mono) >= max(60.0, live_adapter.max_session_seconds - 180.0)
+                ):
+                    session_limit_warned[0] = True
+                    logger.warning(
+                        f"[{live_meta_provider}] Approaching 60-minute Realtime session limit; "
+                        "automatic reconnect is scheduled at 55 minutes."
+                    )
                 if not sync_manager.is_turn_in_progress:
                     async with sync_manager.turn_lock:
                         await sync_manager.check_and_reload_if_needed()
@@ -1132,7 +1357,7 @@ async def entrypoint(ctx: JobContext):
     adapted_stt = RomanizingSTTWrapper(raw_stt)
 
     # Replaceable TTS dynamic instantiation
-    tts = create_tts_adapter(session_id=session_id)
+    tts = create_tts_adapter(session_id=session_id, user_id=bound_user_id)
 
     logger.info(
         f"Active Providers: STT='{settings.effective_stt_provider}', TTS='{settings.effective_tts_provider}'"
@@ -1175,7 +1400,8 @@ async def entrypoint(ctx: JobContext):
         adapted_stt=adapted_stt,
         tts_ref=tts_ref,
         session_id=session_id,
-        ctx=ctx
+        ctx=ctx,
+        user_id=bound_user_id,
     )
 
     async def handle_user_query(user_transcript: str):
@@ -1255,6 +1481,30 @@ async def entrypoint(ctx: JobContext):
             metadata_json={"transcript": user_transcript},
         )
 
+        # Checkpoint 3: Modular Voice turn quota gate before invoking LangGraph + TTS
+        if bound_user_id:
+            q_eval = await _check_worker_quota(bound_user_id, session_id, "voice_modular")
+            if q_eval:
+                q_status = q_eval.get("status")
+                if q_status in ("blocked", "paused"):
+                    logger.warning(f"[LiveKitQuota] Blocking modular voice turn for user={bound_user_id} status={q_status}")
+                    await _publish_quota_event(ctx, "lk.quota.exceeded", q_eval)
+                    try:
+                        await update_agent_state("speaking", searching_kb=False)
+                        closing_msg = "Your usage quota limit has been reached, so this voice session is ending now."
+                        say_h = session.say(closing_msg)
+                        if asyncio.iscoroutine(say_h):
+                            await asyncio.wait_for(say_h, timeout=4.0)
+                    except Exception:
+                        pass
+                    sync_manager.is_turn_in_progress = False
+                    await update_agent_state("idle", searching_kb=False)
+                    await asyncio.sleep(1.2)
+                    asyncio.create_task(_cleanup_standard_session("quota_exceeded"))
+                    return
+                elif q_status in ("warning", "exceeded_soft"):
+                    await _publish_quota_event(ctx, "lk.quota.warning", q_eval)
+
         # Check DB for previous assistant message to resolve sticky context & questions
         session_db_history: List[Dict[str, Any]] = []
         last_asst_text: Optional[str] = None
@@ -1319,7 +1569,13 @@ async def entrypoint(ctx: JobContext):
         if user_lang == "hi" and re.search(r'[\u0600-\u06FF\u0900-\u097F]', user_transcript):
             async def _bg_log_roman(raw_t: str):
                 try:
-                    r_text = await romanize_script(raw_t)
+                    r_text = await romanize_script(
+                        raw_t,
+                        session_id=session_id,
+                        user_id=bound_user_id,
+                        request_id=turn_id,
+                        channel="voice_modular",
+                    )
                     logger.info(f"User Speech Romanized [HI]: '{r_text}'")
                 except Exception:
                     pass
@@ -1395,7 +1651,15 @@ async def entrypoint(ctx: JobContext):
                 )
             else:
                 asyncio.create_task(update_agent_state("thinking", searching_kb=False))
-            result = await graph.ainvoke(initial_state, config=config)
+            _mod_tel_tok = set_telemetry_context(
+                session_id=session_id,
+                user_id=bound_user_id,
+                channel="voice_modular",
+            )
+            try:
+                result = await graph.ainvoke(initial_state, config=config)
+            finally:
+                reset_telemetry_context(_mod_tel_tok)
             if detected_route == "rag":
                 t_tool1 = time.perf_counter()
                 logger.info(
@@ -1459,7 +1723,13 @@ async def entrypoint(ctx: JobContext):
             # Clean response for TTS engine
             spoken_text = strip_citations_for_tts(raw_answer, lang=detected_lang)
             if detected_lang == "hi" and re.search(r'[\u0600-\u06FF\u0900-\u097F]', spoken_text):
-                spoken_text = await romanize_script(spoken_text)
+                spoken_text = await romanize_script(
+                    spoken_text,
+                    session_id=session_id,
+                    user_id=bound_user_id,
+                    request_id=turn_id,
+                    channel="voice_modular",
+                )
 
             logger.info(f"TTS Spoken Output [{detected_lang.upper()}]: {spoken_text}")
             logger.info(

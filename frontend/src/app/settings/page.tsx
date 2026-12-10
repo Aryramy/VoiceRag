@@ -25,6 +25,7 @@ import { RagTab } from "@/components/settings/RagTab";
 import { DiagnosticsTab } from "@/components/settings/DiagnosticsTab";
 import { MigrationModal } from "@/components/settings/MigrationModal";
 import { AdminGuard } from "@/components/admin/AdminGuard";
+import { useBranding } from "@/context/BrandingContext";
 import { authFetch } from "@/lib/apiClient";
 
 interface CategoryTabItem {
@@ -70,6 +71,7 @@ export default function SettingsPage() {
 }
 
 function SettingsPageInner() {
+  const { branding } = useBranding();
   const [activeTab, setActiveTab] = useState<TabCategory>("unified_ai");
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -236,7 +238,7 @@ function SettingsPageInner() {
             </Link>
             <div>
               <div className="flex items-center gap-2.5">
-                <h1 className="text-xl font-bold text-white tracking-tight">VoiceRag Settings</h1>
+                <h1 className="text-xl font-bold text-white tracking-tight">{branding.app_title} Settings</h1>
                 <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 font-semibold">
                   Unified AI v2
                 </span>

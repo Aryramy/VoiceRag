@@ -230,6 +230,89 @@ def test_offline_rag_dynamic_collection_and_short_circuit():
     asyncio.run(_run_test())
 
 
+def test_offline_rag_fastembed_reranker_and_fallback(caplog):
+    """
+    Verifies OfflineRAGPipeline._get_reranker and retrieve() use fastembed.TextCrossEncoder
+    without importing sentence_transformers, fall back cleanly to BAAI/bge-reranker-base on
+    unsupported model names, and apply OFFLINE_RERANK_THRESHOLD=0.35 sigmoid scoring.
+    """
+    async def _run_test():
+        from qdrant_client import QdrantClient
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+        from app.config import settings
+        import app.core.database as app_db
+
+        temp_dir = tempfile.mkdtemp(prefix="test_qdrant_offline_rerank_")
+        try:
+            qclient = QdrantClient(path=temp_dir)
+            pipeline = OfflineRAGPipeline(
+                qdrant_client=qclient,
+                fastembed_cache_dir=str(settings.FASTEMBED_CACHE_DIR),
+                offline_only=True,
+            )
+
+            # 1. Unsupported model falls back gracefully to BAAI/bge-reranker-base
+            with caplog.at_level("WARNING", logger="offline_rag_pipeline"):
+                encoder = pipeline._get_reranker("unsupported/nonexistent-reranker", offline_only=True)
+            assert isinstance(encoder, TextCrossEncoder)
+            assert encoder.model_name == "BAAI/bge-reranker-base"
+            assert "falling back to 'BAAI/bge-reranker-base'" in caplog.text
+
+            # 2. Index two chunks and verify real ONNX TextCrossEncoder rerank_pairs + sigmoid threshold
+            async def mock_embed_dense(c, texts, is_query=False):
+                return [[0.2] * 384 for _ in texts]
+
+            pipeline._embed_dense = mock_embed_dense
+            cfg = OfflineRAGConfig(
+                embed_model="qwen3-embedding:0.6b",
+                rerank_enabled=True,
+                rerank_model="unsupported/nonexistent-reranker",
+                rerank_threshold=0.35,
+                offline_only=True,
+            )
+
+            with patch.object(app_db, "record_document", new=AsyncMock()), \
+                 patch.object(
+                     app_db,
+                     "get_documents_auth_map",
+                     new=AsyncMock(return_value={
+                         "SLA_Doc": {"is_approved": 1, "visibility": "public"},
+                         "IceCream_Doc": {"is_approved": 1, "visibility": "public"},
+                     }),
+                 ):
+                await pipeline.index_document(
+                    cfg,
+                    "URGENT Direct Task SLA requires a response within 2 hours and same day completion.",
+                    doc_title="SLA_Doc",
+                    section_title="Urgent SLA",
+                    visibility="public",
+                )
+                await pipeline.index_document(
+                    cfg,
+                    "Vanilla and chocolate ice cream cones are served every Friday afternoon.",
+                    doc_title="IceCream_Doc",
+                    section_title="Dessert Menu",
+                    visibility="public",
+                )
+
+                hits = await pipeline.retrieve(
+                    cfg,
+                    "What is the urgent direct task SLA response time?",
+                    user_role="user",
+                    allowed_visibilities=("public",),
+                )
+
+            assert len(hits) == 1
+            assert hits[0].doc_title == "SLA_Doc"
+            assert hits[0].score >= 0.35
+
+            qclient.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    asyncio.run(_run_test())
+
+
 # ==============================================================================
 # 4. BACKWARD COMPATIBILITY & CLOUD PROVIDER INTEGRATION TESTS
 # ==============================================================================

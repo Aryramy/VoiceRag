@@ -17,9 +17,12 @@ import {
   Shield,
   Users,
   ScrollText,
+  Palette,
 } from "lucide-react";
 import { SidebarShell } from "@/components/ui/SidebarShell";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { useAuth } from "@/context/AuthContext";
+import { useBranding } from "@/context/BrandingContext";
 
 interface NavItem {
   label: string;
@@ -72,6 +75,12 @@ const NAV_ITEMS: NavItem[] = [
     description: "Token spend & telemetry",
   },
   {
+    label: "Branding",
+    href: "/admin/branding",
+    icon: Palette,
+    description: "Logos, theme & white-label copy",
+  },
+  {
     label: "Diagnostics",
     href: "/admin/diagnostics",
     icon: Activity,
@@ -82,6 +91,7 @@ const NAV_ITEMS: NavItem[] = [
 export function AdminSidebar() {
   const pathname = usePathname();
   const { user, logout } = useAuth();
+  const { branding } = useBranding();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [isDark, setIsDark] = useState(true);
 
@@ -106,16 +116,14 @@ export function AdminSidebar() {
     <SidebarShell
       className="w-64"
       header={
-        <div className="flex items-center gap-2.5 px-2">
-          <div className="w-8 h-8 rounded-lg bg-accent/10 border border-accent/20 flex items-center justify-center text-accent">
-            <Shield className="w-4 h-4" />
-          </div>
-          <div>
-            <div className="font-serif font-semibold text-sm text-content-primary">
-              Control Plane
+        <div className="flex items-center gap-2.5 px-2 min-w-0">
+          <BrandLogo branding={branding} variant="admin" />
+          <div className="min-w-0">
+            <div className="font-serif font-semibold text-sm text-content-primary truncate">
+              {branding.admin_portal_title}
             </div>
-            <div className="text-[10px] font-mono text-content-muted">
-              VoiceRag Admin
+            <div className="text-[10px] font-mono text-content-muted truncate">
+              {branding.app_title} Admin
             </div>
           </div>
         </div>

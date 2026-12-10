@@ -33,6 +33,16 @@ const ACTION_FILTERS = [
   "KB_VISIBILITY_CHANGED",
   "KB_VISIBILITY_RECONCILED",
   "RAG_ABSTENTION_GATE",
+  "QUOTA_UPDATED",
+  "QUOTA_TOPUP",
+  "QUOTA_RESET",
+  "QUOTA_EXCEEDED",
+  "BRANDING_UPDATED",
+  "BRANDING_ASSET_UPLOADED",
+  "BRANDING_ASSET_REMOVED",
+  "BRANDING_RESET",
+  "DOCUMENT_VERSION_UPLOADED",
+  "DOCUMENT_VERSION_ROLLED_BACK",
 ];
 
 const PAGE_LIMIT = 25;
@@ -89,14 +99,31 @@ export default function AdminAuditLogsPage() {
       action.includes("DEACTIVATED") ||
       action.includes("REVOKED") ||
       action.includes("DELETED") ||
-      action.includes("CLEANED")
+      action.includes("CLEANED") ||
+      action.includes("EXCEEDED") ||
+      action.includes("ASSET_REMOVED")
     ) {
       return "danger";
     }
-    if (action.includes("SUCCESS") || action.includes("ACCEPTED") || action.includes("REACTIVATED")) {
+    if (
+      action.includes("SUCCESS") ||
+      action.includes("ACCEPTED") ||
+      action.includes("REACTIVATED") ||
+      action.includes("TOPUP") ||
+      action.includes("BRANDING_UPDATED") ||
+      action.includes("ASSET_UPLOADED") ||
+      action.includes("DOCUMENT_VERSION_UPLOADED")
+    ) {
       return "approved";
     }
-    if (action.includes("VISIBILITY") || action.includes("ROLE") || action.includes("INVITE")) {
+    if (
+      action.includes("VISIBILITY") ||
+      action.includes("ROLE") ||
+      action.includes("INVITE") ||
+      action.includes("QUOTA") ||
+      action.includes("BRANDING_RESET") ||
+      action.includes("DOCUMENT_VERSION_ROLLED_BACK")
+    ) {
       return "warning";
     }
     if (action.includes("ABSTENTION")) {

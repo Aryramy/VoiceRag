@@ -1,10 +1,12 @@
+import asyncio
+import json
+import logging
 import os
 import re
-import logging
-import uuid
-import asyncio
 import time
-from typing import Dict, Any, List
+import uuid
+from collections import OrderedDict
+from typing import Dict, Any, List, Optional, Tuple
 
 try:
     from google import genai
@@ -15,11 +17,18 @@ except ImportError:
     types = None  # type: ignore
     _GENAI_AVAILABLE = False
 import httpx
+import openai
 from langchain_core.runnables import RunnableConfig
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from langchain_openai import ChatOpenAI
 from app.core.state import AgenticVoiceState
-from app.core.qdrant_client import search_qdrant, QdrantUnavailableError, get_reranker
+from app.core.qdrant_client import (
+    search_qdrant,
+    multi_query_search_qdrant,
+    QdrantUnavailableError,
+    get_reranker,
+    expand_query_for_retrieval,
+)
 from app.core.database import (
     record_api_usage,
     record_usage_background,
@@ -43,8 +52,76 @@ def _node_channel(config: RunnableConfig | None) -> str:
         return "text"
     return "voice_modular"
 
+_FAST_OPENAI_CLIENT_CACHE: Dict[Tuple[str, str, str], ChatOpenAI] = {}
+_ASYNC_OPENAI_SDK_CACHE: Dict[Tuple[int, str, str], openai.AsyncOpenAI] = {}
+
+
+def _get_fast_openai_client(model_name: str, base_url: str, api_key: str) -> Any:
+    if not isinstance(ChatOpenAI, type):
+        return ChatOpenAI(
+            model=model_name,
+            openai_api_base=base_url,
+            openai_api_key=api_key,
+            temperature=0.0,
+        )
+    key = (str(model_name or ""), str(base_url or ""), str(api_key or ""))
+    client = _FAST_OPENAI_CLIENT_CACHE.get(key)
+    if client is None:
+        client = ChatOpenAI(
+            model=model_name,
+            openai_api_base=base_url,
+            openai_api_key=api_key,
+            temperature=0.0,
+        )
+        _FAST_OPENAI_CLIENT_CACHE[key] = client
+    return client
+
+
+def _get_async_openai_sdk(base_url: str, api_key: str) -> openai.AsyncOpenAI:
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    key = (loop_id, str(base_url or ""), str(api_key or ""))
+    client = _ASYNC_OPENAI_SDK_CACHE.get(key)
+    if client is None:
+        client = openai.AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=5.0,
+            max_retries=0,
+        )
+        _ASYNC_OPENAI_SDK_CACHE[key] = client
+    return client
+
+
 def warm_llm_clients(api_key: str | None = None) -> None:
-    pass
+    eff_key = api_key or settings.effective_llm_api_key
+    if eff_key and settings.effective_llm_provider not in ("local", "gemini"):
+        _get_fast_openai_client(
+            settings.effective_fast_model,
+            settings.effective_llm_base_url,
+            eff_key,
+        )
+
+
+async def prewarm_llm_pool(api_key: str | None = None) -> None:
+    """Open and warm the AsyncOpenAI /chat/completions TCP/TLS pool at startup."""
+    eff_key = api_key or settings.effective_llm_api_key
+    if eff_key and settings.effective_llm_provider not in ("local", "gemini"):
+        try:
+            sdk = _get_async_openai_sdk(settings.effective_llm_base_url, eff_key)
+            await asyncio.wait_for(
+                sdk.chat.completions.create(
+                    model=settings.effective_fast_model,
+                    messages=[{"role": "user", "content": "ok"}],
+                    max_tokens=1,
+                    temperature=0.0,
+                ),
+                timeout=3.0,
+            )
+        except Exception:
+            pass
 
 
 def _resolve_llm_provider_name() -> str:
@@ -302,69 +379,285 @@ def normalize_context_chunk(text: str) -> str:
     text = re.sub(r'MCIT Qatar[^\n]*\n?', '', text, flags=re.IGNORECASE)
     return text.strip()
 
-async def rewrite_query_node(state: AgenticVoiceState, config: RunnableConfig | None = None) -> Dict[str, Any]:
-    raw = state.get("raw_query", "")
-    session_id = (
-        state.get("session_id")
-        or (config.get("configurable", {}).get("thread_id") if config else "")
-        or "default-session"
-    )
-    base_req_id = state.get("request_id") or str(uuid.uuid4())
+_DECOMPOSITION_CACHE: "OrderedDict[str, Tuple[float, Tuple[str, str, List[str]]]]" = OrderedDict()
+_DECOMPOSITION_CACHE_MAX = 256
+_DECOMPOSITION_CACHE_TTL_S = 300.0
 
-    if settings.effective_llm_provider == "local":
-        return {"rewritten_query": raw, "session_id": session_id, "request_id": base_req_id}
+_LITERAL_CODE_LOOKUP_RX = re.compile(
+    r"^\s*(?:"
+    r"(?:section|clause|appendix|annex|schedule|exhibit|article|part|table|attachment|form|email)\s+[a-z0-9.\-]+(?:\s+[a-z0-9.\-]{1,24}){0,2}"
+    r"|\d{3,5}\s+form"
+    r"|[A-Z]{2,8}[-_/]\d{2,10}(?:[-_/][A-Za-z0-9]+)?"
+    r")\s*\??\s*$",
+    re.IGNORECASE,
+)
 
-    api_key = (
-        config.get("configurable", {}).get("api_key")
-        or config.get("configurable", {}).get("openrouter_key")
-        if config and "configurable" in config
-        else settings.effective_llm_api_key
-    ) or settings.effective_llm_api_key
+_XREF_CUE_RX = re.compile(
+    r"\b(?:see|refer\s+to|pursuant\s+to|subject\s+to|"
+    r"as\s+(?:defined|detailed|specified|described|outlined|set\s+forth)\s+in|"
+    r"per|under)\s+"
+    r"(Section|Clause|Appendix|Annex|Schedule|Exhibit|Article|Part|Table|Attachment)\s+"
+    r"([A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)\b",
+    re.IGNORECASE,
+)
 
-    history = state.get("messages", [])[-4:]
-    prompt = (
-        f"You are a query preprocessor and router for a semantic vector database.\n"
-        f"Rewrite the following spoken user query into a concise, natural semantic search phrase optimized for text embedding retrieval against an English enterprise knowledge base.\n"
-        f"Strict rules:\n"
-        f"1. DO NOT write SQL, Cypher, code, operators, or boolean logic.\n"
-        f"2. DO NOT add conversational filler, quotes, or punctuation.\n"
-        f"3. Explicit Negative Examples for Social Turns:\n"
-        f"   - 'This is amazing.' -> output EXACTLY: 'SOCIAL'\n"
-        f"   - 'Very nice.' -> output EXACTLY: 'SOCIAL'\n"
-        f"   - 'Sure, I will let you know.' -> output EXACTLY: 'SOCIAL'\n"
-        f"   If the input is social small talk, compliments, or conversational acknowledgements without factual search intent, output EXACTLY: 'SOCIAL'.\n"
-        f"4. If the user query is in Hindi, Urdu, Hinglish, or Arabic (including Gulf/Qatari Arabic), map the core intent into clear English search terms "
-        f"(e.g. 'phone paani mein girna' -> 'phone water liquid damage warranty coverage', 'refund aane mein kitne din lagenge' -> 'refund processing days timeline', "
-        f"'أبي أرجع منتج خربان' -> 'return defective product warranty refund policy') so it matches English documents in the vector store.\n"
-        f"5. Return ONLY the plain text search phrase or 'SOCIAL'.\n\n"
-        f"Conversation History: {history}\n"
-        f"User Query: {raw}"
-    )
 
-    # 1. High-speed Gemini Flash path (ultra-low TTFT)
-    user_id = state.get("user_id")
-    channel = _node_channel(config)
-    if settings.effective_llm_provider == "gemini" and _GENAI_AVAILABLE and settings.GEMINI_API_KEY:
-        t_rw0 = time.perf_counter()
+def is_literal_code_lookup(query: str) -> bool:
+    """Return True only for literal ID/section/form code lookups that need no multi-query bridging."""
+    q = (query or "").strip()
+    if not q or len(q) > 80:
+        return False
+    return bool(_LITERAL_CODE_LOOKUP_RX.match(q))
+
+
+def _parse_decomposition_json(
+    raw_text: str,
+    fallback_query: str,
+    *,
+    preserve_english_primary: bool = False,
+    max_queries: int = 3,
+) -> Tuple[str, str, List[str]]:
+    """Parse LLM JSON/text output into (route, primary_query, search_queries)."""
+    txt = (raw_text or "").strip()
+    if not txt:
+        return "rag", fallback_query, [fallback_query]
+    if txt.upper() in ("SOCIAL", "ROUTE=SOCIAL"):
+        return "social", fallback_query, []
+
+    # Strip markdown code fences if present
+    txt_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE | re.DOTALL).strip()
+    m_obj = re.search(r"\{.*\}", txt_clean, flags=re.DOTALL)
+    if m_obj:
         try:
-            client = genai.Client(api_key=settings.GEMINI_API_KEY)
-            model_name = settings.GEMINI_FAST_MODEL or "gemini-3.1-flash-lite"
-            res = await client.aio.models.generate_content(
-                model=model_name,
-                contents=prompt
-            )
-            usage = extract_gemini_usage(getattr(res, "usage_metadata", None))
+            obj = json.loads(m_obj.group(0))
+            if isinstance(obj, dict):
+                r_val = str(obj.get("route") or "rag").strip().lower()
+                if r_val == "social":
+                    return "social", fallback_query, []
+                prim = (
+                    fallback_query
+                    if preserve_english_primary
+                    else (expand_query_for_retrieval(str(obj.get("primary") or fallback_query)) or fallback_query)
+                )
+                raw_qs = obj.get("queries")
+                qs: List[str] = []
+                if prim:
+                    qs.append(prim)
+                if isinstance(raw_qs, list):
+                    for item in raw_qs:
+                        nq = expand_query_for_retrieval(str(item or ""))
+                        if nq and nq.lower() not in {x.lower() for x in qs}:
+                            qs.append(nq)
+                        if len(qs) >= max_queries:
+                            break
+                return "rag", prim, (qs[:max_queries] if qs else [prim])
+        except Exception:
+            pass
+
+    # Fallback: plain-text single/multi-line rewrite
+    lines = [
+        expand_query_for_retrieval(re.sub(r"^[\-\*\d\.\)\s]+", "", ln).strip(" \"'"))
+        for ln in txt_clean.splitlines()
+        if ln.strip()
+    ]
+    lines = [ln for ln in lines if ln and ln.upper() not in ("SOCIAL", "N/A", "NONE", "NULL")]
+    if not lines:
+        return "rag", fallback_query, [fallback_query]
+    prim = lines[0]
+    deduped: List[str] = []
+    for ln in lines:
+        if ln.lower() not in {x.lower() for x in deduped}:
+            deduped.append(ln)
+        if len(deduped) >= 3:
+            break
+    return "rag", prim, deduped
+
+
+async def decompose_query_for_retrieval(
+    raw_query: str,
+    *,
+    history: List[Any] | None = None,
+    api_key: Optional[str] = None,
+    session_id: str = "default-session",
+    user_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+    channel: str = "text",
+    operation: str = "query_rewrite",
+    timeout_s: float = 4.0,
+    max_queries: int = 3,
+) -> Tuple[str, str, List[str]]:
+    """Domain-agnostic single-call translation + coreference + sub-query decomposition.
+
+    Returns (route, primary_query, search_queries).
+    Skips LLM only for literal ID/section-code lookups or TTL-cached identical queries.
+    """
+    clean_raw = expand_query_for_retrieval(raw_query)
+    if not clean_raw:
+        return "rag", "", []
+
+    if is_literal_code_lookup(clean_raw):
+        return "rag", clean_raw, [clean_raw]
+
+    eff_max_queries = 2 if int(max_queries or 3) <= 2 else 3
+    eff_timeout_s = min(float(timeout_s), 1.35) if eff_max_queries <= 2 else float(timeout_s)
+
+    hist_slice = (history or [])[-4:]
+    hist_sig = "|".join(
+        f"{getattr(m, 'type', 'm')}:{str(getattr(m, 'content', m))[:80]}" for m in hist_slice
+    )
+    prov = settings.effective_llm_provider
+    cache_key = f"{prov}::nq{eff_max_queries}::{clean_raw.lower()}::{hash(hist_sig)}"
+    cached_entry = _DECOMPOSITION_CACHE.get(cache_key)
+    if cached_entry is not None:
+        exp_ts, cached_val = cached_entry
+        if time.monotonic() < exp_ts:
+            _DECOMPOSITION_CACHE.move_to_end(cache_key)
+            return cached_val
+        _DECOMPOSITION_CACHE.pop(cache_key, None)
+
+    history_block = "\n".join(
+        f"- {getattr(m, 'type', 'msg')}: {str(getattr(m, 'content', m))[:200]}"
+        for m in hist_slice
+    ) or "(none)"
+
+    is_en_input = detect_user_language(clean_raw, history=history) == "en"
+    has_pronoun_ref = bool(history and re.search(r"\b(it|this|that|these|those|they|them|its|their|he|she|him|his|her)\b", clean_raw, re.IGNORECASE))
+    preserve_en_primary = is_en_input and not has_pronoun_ref
+    use_single_line_voice = (eff_max_queries <= 2 and preserve_en_primary and not hist_slice)
+    if use_single_line_voice:
+        prompt = (
+            "Rewrite into one concise 6-12 word search phrase preserving the exact main entity/person/subject name "
+            "and adding formal document section terms covering both primary findings/classifications/rules and background history/exceptions "
+            f"(NO question mark, NO filler, NO bare comma list): {clean_raw}"
+        )
+    elif eff_max_queries <= 2:
+        prompt = (
+            "You are a domain-agnostic multilingual query translator and fast search expander for an enterprise knowledge base.\n"
+            "Convert the user's input into English (translating if non-English and resolving pronouns from history if needed) "
+            "and generate 1 focused complementary English expansion query.\n\n"
+            "Rules:\n"
+            "1. If and only if the input is purely social small talk, greeting, compliment, or closing acknowledgement "
+            "with NO factual or document lookup intent, return JSON: {\"route\": \"social\", \"primary\": \"\", \"queries\": []}\n"
+            "2. Otherwise return JSON:\n"
+            "   {\"route\": \"rag\", \"primary\": \"<concise English version of the user's question preserving any entity names>\",\n"
+            "    \"queries\": [\"<q1: formal section concepts, classifications, or background history WITHOUT repeating the person/entity name from primary so OCR/spelling variants score cleanly>\"]}\n"
+            "3. Keep each query concise (3 to 9 words), plain text, NO boolean operators, and output ONLY valid JSON.\n\n"
+            f"Recent History:\n{history_block}\n"
+            f"User Query: {clean_raw}"
+        )
+    else:
+        prompt = (
+            "You are a domain-agnostic multilingual query translator and search decomposer for an enterprise knowledge base.\n"
+            "Convert the user's input into English (translating if non-English and resolving pronouns from history if needed) "
+            "and generate 2 complementary high-recall English search queries.\n\n"
+            "Rules:\n"
+            "1. If and only if the input is purely social small talk, greeting, compliment, or closing acknowledgement "
+            "with NO factual or document lookup intent, return JSON: {\"route\": \"social\", \"primary\": \"\", \"queries\": []}\n"
+            "2. Otherwise return JSON:\n"
+            "   {\"route\": \"rag\", \"primary\": \"<concise English version of the user's question>\",\n"
+            "    \"queries\": [\n"
+            "      \"<q1: formal document/section-heading phrasing using distinct synonyms while keeping the exact entity/subject name>\",\n"
+            "      \"<q2: core underlying records, background history, classifications, conditions, or exceptions WITHOUT repeating the person/entity/brand name from q1 so OCR/spelling variants and multi-page sections still score cleanly>\"\n"
+            "    ]}\n"
+            "3. Preserve exact entity names (people, organizations, products, properties, IDs, codes) verbatim in primary and q1, and omit repeating proper entity names in q2.\n"
+            "4. Keep each query concise (3 to 9 words), plain text, NO boolean operators, and avoid generic filler words like 'document' or 'information'.\n"
+            "5. Output ONLY valid JSON.\n\n"
+            f"Recent History:\n{history_block}\n"
+            f"User Query: {clean_raw}"
+        )
+
+    timeout_s = eff_timeout_s
+    deadline = time.perf_counter() + timeout_s
+
+    eff_req_id = request_id or str(uuid.uuid4())
+    raw_out: Optional[str] = None
+
+    # Local LLM path (single bounded call when local server is available; graceful fallback)
+    if prov == "local":
+        t_loc0 = time.perf_counter()
+        try:
+            from app.services.local_llm_service import stream_local_chat
+            local_model = settings.LOCAL_LLM_MODEL or settings.effective_fast_model
+            chunks: List[str] = []
+            local_usage: Dict[str, Any] = {}
+
+            async def _run_local() -> str:
+                async for tok in stream_local_chat(
+                    runtime=settings.LOCAL_CHAT_RUNTIME,
+                    base_url=settings.LOCAL_LLM_URL,
+                    model=local_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=160,
+                    temperature=0.0,
+                    disable_thinking=settings.LOCAL_DISABLE_THINKING,
+                    scrub_think_tags=settings.LOCAL_SCRUB_THINK_TAGS,
+                    api_key=settings.LOCAL_LLM_API_KEY,
+                    num_ctx=settings.LOCAL_NUM_CTX,
+                    usage_out=local_usage,
+                ):
+                    chunks.append(tok)
+                return "".join(chunks).strip()
+
+            raw_out = await asyncio.wait_for(_run_local(), timeout=timeout_s)
             record_usage_background(
-                request_id=f"{base_req_id}_rewrite",
+                request_id=f"{eff_req_id}_rewrite_local",
                 session_id=session_id,
                 user_id=user_id,
                 channel=channel,
                 capability="llm",
-                operation="query_rewrite",
+                operation=operation,
+                provider="local",
+                model_id=local_model,
+                input_tokens=int(local_usage.get("input_tokens") or max(1, len(prompt) // 4)),
+                output_tokens=int(local_usage.get("output_tokens") or max(1, len(raw_out or "") // 4)),
+                usage_source="provider_exact" if local_usage.get("has_usage") else "estimated",
+                latency_ms=(time.perf_counter() - t_loc0) * 1000,
+                status="success",
+            )
+        except Exception as loc_err:
+            logger.debug(f"[decompose_query] Local decomposition skipped/fell back ({type(loc_err).__name__}: {loc_err})")
+            return "rag", clean_raw, [clean_raw]
+
+    # Gemini Fast path
+    if raw_out is None and prov == "gemini" and _GENAI_AVAILABLE and settings.GEMINI_API_KEY:
+        t_rw0 = time.perf_counter()
+        model_name = settings.GEMINI_FAST_MODEL or "gemini-3.1-flash-lite"
+        try:
+            g_cache = globals().setdefault("_FAST_GEMINI_CLIENT_CACHE", {})
+            g_client = g_cache.get(settings.GEMINI_API_KEY)
+            if g_client is None:
+                g_client = genai.Client(api_key=settings.GEMINI_API_KEY)
+                g_cache[settings.GEMINI_API_KEY] = g_client
+            g_cfg = None
+            if types is not None:
+                try:
+                    g_cfg = types.GenerateContentConfig(
+                        temperature=0.0,
+                        max_output_tokens=40 if use_single_line_voice else 180,
+                        thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    )
+                except Exception:
+                    g_cfg = types.GenerateContentConfig(
+                        temperature=0.0,
+                        max_output_tokens=40 if use_single_line_voice else 180,
+                    )
+            res = await asyncio.wait_for(
+                g_client.aio.models.generate_content(model=model_name, contents=prompt, config=g_cfg),
+                timeout=timeout_s,
+            )
+            raw_out = (res.text or "").strip()
+            usage = extract_gemini_usage(getattr(res, "usage_metadata", None))
+            record_usage_background(
+                request_id=f"{eff_req_id}_rewrite",
+                session_id=session_id,
+                user_id=user_id,
+                channel=channel,
+                capability="llm",
+                operation=operation,
                 provider="gemini",
                 model_id=model_name,
                 input_tokens=usage["input_tokens"] if usage["has_usage"] else max(1, len(prompt) // 4),
-                output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(res.text or "") // 4),
+                output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(raw_out) // 4),
                 cached_tokens=usage.get("cached_tokens", 0),
                 thinking_tokens=usage.get("thinking_tokens", 0),
                 audio_input_tokens=usage.get("audio_input_tokens", 0),
@@ -373,183 +666,269 @@ async def rewrite_query_node(state: AgenticVoiceState, config: RunnableConfig | 
                 latency_ms=(time.perf_counter() - t_rw0) * 1000,
                 metadata_json=usage["raw_metadata"],
             )
-
-            rewritten = res.text.strip() if res.text else raw
-            rewritten = re.sub(r'^["\']|["\']$', '', rewritten).strip()
-            if rewritten.upper() == "SOCIAL":
-                return {
-                    "rewritten_query": raw,
-                    "route": "social",
-                    "needs_retrieval": False,
-                    "session_id": session_id,
-                    "request_id": base_req_id
-                }
-            if rewritten:
-                return {"rewritten_query": rewritten, "session_id": session_id, "request_id": base_req_id}
+            if use_single_line_voice and raw_out:
+                exp_line = expand_query_for_retrieval(raw_out.strip(" \"'`\n"))
+                fast_qs = [clean_raw]
+                if exp_line and exp_line.lower() != clean_raw.lower():
+                    fast_qs.append(exp_line)
+                parsed_fast = ("rag", clean_raw, fast_qs[:2])
+                _DECOMPOSITION_CACHE[cache_key] = (time.monotonic() + _DECOMPOSITION_CACHE_TTL_S, parsed_fast)
+                if len(_DECOMPOSITION_CACHE) > _DECOMPOSITION_CACHE_MAX:
+                    _DECOMPOSITION_CACHE.popitem(last=False)
+                return parsed_fast
         except Exception as e:
-            logger.warning(f"Gemini Flash query rewrite failed ({e}), using OpenAI/OpenRouter fallback...")
+            logger.warning(f"Gemini Flash query decomposition failed ({e}), trying fallback...")
             record_usage_background(
-                request_id=f"{base_req_id}_rewrite_err",
+                request_id=f"{eff_req_id}_rewrite_err",
                 session_id=session_id,
                 user_id=user_id,
                 channel=channel,
                 capability="llm",
-                operation="query_rewrite",
+                operation=operation,
                 provider="gemini",
-                model_id=settings.GEMINI_FAST_MODEL or "gemini-3.1-flash-lite",
+                model_id=model_name,
                 status="failed",
                 error_message=str(e),
                 latency_ms=(time.perf_counter() - t_rw0) * 1000,
             )
 
-    # 2. OpenAI / OpenRouter / CheaperInference fallback path
-    t_rw1 = time.perf_counter()
-    try:
-        model_name = settings.effective_fast_model
-        provider_name = _resolve_llm_provider_name()
-        llm = ChatOpenAI(
-            model=model_name,
-            openai_api_base=settings.effective_llm_base_url,
-            openai_api_key=api_key,
-            temperature=0.0
-        )
-        res = await llm.ainvoke([HumanMessage(content=prompt)])
-        usage = extract_openai_usage(res)
-        rewritten = res.content.strip() if hasattr(res, "content") else str(res).strip()
-        record_usage_background(
-            request_id=f"{base_req_id}_rewrite",
-            session_id=session_id,
-            user_id=user_id,
-            channel=channel,
-            capability="llm",
-            operation="query_rewrite",
-            provider=provider_name,
-            model_id=model_name,
-            input_tokens=usage["input_tokens"] if usage["has_usage"] else max(1, len(prompt) // 4),
-            output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(rewritten) // 4),
-            cached_tokens=usage.get("cached_tokens", 0),
-            thinking_tokens=usage.get("thinking_tokens", 0),
-            provider_cost_usd=usage.get("provider_cost_usd"),
-            usage_source="provider_exact" if usage["has_usage"] else "estimated",
-            latency_ms=(time.perf_counter() - t_rw1) * 1000,
-            metadata_json=usage["raw_metadata"],
-        )
-        rewritten = re.sub(r'^["\']|["\']$', '', rewritten).strip()
-        if rewritten.upper() == "SOCIAL":
-            return {
-                "rewritten_query": raw,
-                "route": "social",
-                "needs_retrieval": False,
-                "session_id": session_id,
-                "request_id": base_req_id
-            }
-        return {"rewritten_query": rewritten if rewritten else raw, "session_id": session_id, "request_id": base_req_id}
-    except Exception as e:
-        record_usage_background(
-            request_id=f"{base_req_id}_rewrite_err",
-            session_id=session_id,
-            user_id=user_id,
-            channel=channel,
-            capability="llm",
-            operation="query_rewrite",
-            provider=_resolve_llm_provider_name(),
-            model_id=settings.effective_fast_model,
-            status="failed",
-            error_message=str(e),
-            latency_ms=(time.perf_counter() - t_rw1) * 1000,
-        )
-        if settings.CHEAPER_INFERENCE_API_KEY and "cheaperinference" not in str(settings.effective_llm_base_url).lower():
-            t_rw2 = time.perf_counter()
+    # OpenAI / OpenRouter / CheaperInference path
+    if raw_out is None:
+        eff_api_key = api_key or settings.effective_llm_api_key
+        if eff_api_key:
+            t_rw1 = time.perf_counter()
+            model_name = settings.effective_fast_model
+            provider_name = _resolve_llm_provider_name()
             try:
-                fallback_model = settings.CHEAPER_INFERENCE_MODEL or "gemini-3.1-flash-lite"
-                fallback_llm = ChatOpenAI(
-                    model=fallback_model,
-                    openai_api_base=settings.CHEAPER_INFERENCE_BASE_URL,
-                    openai_api_key=settings.CHEAPER_INFERENCE_API_KEY,
-                    temperature=0.0
+                if use_single_line_voice and isinstance(ChatOpenAI, type):
+                    sdk = _get_async_openai_sdk(settings.effective_llm_base_url, eff_api_key)
+                    sdk_res = await asyncio.wait_for(
+                        sdk.chat.completions.create(
+                            model=model_name,
+                            messages=[{"role": "user", "content": prompt}],
+                            max_tokens=40,
+                            temperature=0.0,
+                        ),
+                        timeout=timeout_s,
+                    )
+                    exp_line = expand_query_for_retrieval(
+                        (sdk_res.choices[0].message.content or "").strip(" \"'`\n")
+                    )
+                    sdk_usage = getattr(sdk_res, "usage", None)
+                    in_t = int(getattr(sdk_usage, "prompt_tokens", 0) or max(1, len(prompt) // 4))
+                    out_t = int(getattr(sdk_usage, "completion_tokens", 0) or max(1, len(exp_line) // 4))
+                    record_usage_background(
+                        request_id=f"{eff_req_id}_rewrite",
+                        session_id=session_id,
+                        user_id=user_id,
+                        channel=channel,
+                        capability="llm",
+                        operation=operation,
+                        provider=provider_name,
+                        model_id=model_name,
+                        input_tokens=in_t,
+                        output_tokens=out_t,
+                        usage_source="provider_exact" if sdk_usage is not None else "estimated",
+                        latency_ms=(time.perf_counter() - t_rw1) * 1000,
+                    )
+                    fast_qs = [clean_raw]
+                    if exp_line and exp_line.lower() != clean_raw.lower():
+                        fast_qs.append(exp_line)
+                    parsed_fast = ("rag", clean_raw, fast_qs[:2])
+                    _DECOMPOSITION_CACHE[cache_key] = (time.monotonic() + _DECOMPOSITION_CACHE_TTL_S, parsed_fast)
+                    if len(_DECOMPOSITION_CACHE) > _DECOMPOSITION_CACHE_MAX:
+                        _DECOMPOSITION_CACHE.popitem(last=False)
+                    return parsed_fast
+
+                llm_client = _get_fast_openai_client(
+                    model_name,
+                    settings.effective_llm_base_url,
+                    eff_api_key,
                 )
-                res = await fallback_llm.ainvoke([HumanMessage(content=prompt)])
+                res = await asyncio.wait_for(
+                    llm_client.ainvoke([HumanMessage(content=prompt)]),
+                    timeout=timeout_s,
+                )
+                raw_out = (res.content if hasattr(res, "content") else str(res)).strip()
                 usage = extract_openai_usage(res)
-                rewritten = res.content.strip() if hasattr(res, "content") else str(res).strip()
                 record_usage_background(
-                    request_id=f"{base_req_id}_rewrite_fallback",
+                    request_id=f"{eff_req_id}_rewrite",
                     session_id=session_id,
                     user_id=user_id,
                     channel=channel,
                     capability="llm",
-                    operation="query_rewrite",
-                    provider="cheaperinference",
-                    model_id=fallback_model,
+                    operation=operation,
+                    provider=provider_name,
+                    model_id=model_name,
                     input_tokens=usage["input_tokens"] if usage["has_usage"] else max(1, len(prompt) // 4),
-                    output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(rewritten) // 4),
+                    output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(raw_out) // 4),
                     cached_tokens=usage.get("cached_tokens", 0),
                     thinking_tokens=usage.get("thinking_tokens", 0),
                     provider_cost_usd=usage.get("provider_cost_usd"),
                     usage_source="provider_exact" if usage["has_usage"] else "estimated",
-                    latency_ms=(time.perf_counter() - t_rw2) * 1000,
+                    latency_ms=(time.perf_counter() - t_rw1) * 1000,
                     metadata_json=usage["raw_metadata"],
                 )
-                rewritten = res.content.strip() if hasattr(res, "content") else str(res).strip()
-                rewritten = re.sub(r'^["\']|["\']$', '', rewritten).strip()
-                if rewritten.upper() == "SOCIAL":
-                    return {
-                        "rewritten_query": raw,
-                        "route": "social",
-                        "needs_retrieval": False,
-                        "session_id": session_id,
-                        "request_id": base_req_id
-                    }
-                if rewritten:
-                    return {"rewritten_query": rewritten, "session_id": session_id, "request_id": base_req_id}
-            except Exception:
-                pass
+            except Exception as e:
+                record_usage_background(
+                    request_id=f"{eff_req_id}_rewrite_err",
+                    session_id=session_id,
+                    user_id=user_id,
+                    channel=channel,
+                    capability="llm",
+                    operation=operation,
+                    provider=provider_name,
+                    model_id=model_name,
+                    status="failed",
+                    error_message=str(e),
+                    latency_ms=(time.perf_counter() - t_rw1) * 1000,
+                )
+                # Never cascade into slow fallback LLM providers once deadline has expired or on TimeoutError
+                if isinstance(e, (asyncio.TimeoutError, TimeoutError)) or (deadline - time.perf_counter()) < 0.3:
+                    return "rag", clean_raw, [clean_raw]
+                if settings.CHEAPER_INFERENCE_API_KEY and "cheaperinference" not in str(settings.effective_llm_base_url).lower():
+                    t_rw2 = time.perf_counter()
+                    try:
+                        fb_model = settings.CHEAPER_INFERENCE_MODEL or "gemini-3.1-flash-lite"
+                        fb_llm = ChatOpenAI(
+                            model=fb_model,
+                            openai_api_base=settings.CHEAPER_INFERENCE_BASE_URL,
+                            openai_api_key=settings.CHEAPER_INFERENCE_API_KEY,
+                            temperature=0.0,
+                        )
+                        fb_res = await asyncio.wait_for(
+                            fb_llm.ainvoke([HumanMessage(content=prompt)]),
+                            timeout=timeout_s,
+                        )
+                        raw_out = (fb_res.content if hasattr(fb_res, "content") else str(fb_res)).strip()
+                        usage = extract_openai_usage(fb_res)
+                        record_usage_background(
+                            request_id=f"{eff_req_id}_rewrite_fallback",
+                            session_id=session_id,
+                            user_id=user_id,
+                            channel=channel,
+                            capability="llm",
+                            operation=operation,
+                            provider="cheaperinference",
+                            model_id=fb_model,
+                            input_tokens=usage["input_tokens"] if usage["has_usage"] else max(1, len(prompt) // 4),
+                            output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(raw_out) // 4),
+                            cached_tokens=usage.get("cached_tokens", 0),
+                            thinking_tokens=usage.get("thinking_tokens", 0),
+                            provider_cost_usd=usage.get("provider_cost_usd"),
+                            usage_source="provider_exact" if usage["has_usage"] else "estimated",
+                            latency_ms=(time.perf_counter() - t_rw2) * 1000,
+                            metadata_json=usage["raw_metadata"],
+                        )
+                    except Exception:
+                        pass
+                if raw_out is None and settings.OPENROUTER_API_KEY and "openrouter" not in str(settings.effective_llm_base_url).lower():
+                    try:
+                        fb_model = settings.OPENROUTER_FAST_MODEL or "openai/gpt-4o-mini"
+                        fb_llm = ChatOpenAI(
+                            model=fb_model,
+                            openai_api_base=settings.OPENROUTER_BASE_URL,
+                            openai_api_key=settings.OPENROUTER_API_KEY,
+                            temperature=0.0,
+                        )
+                        fb_res = await asyncio.wait_for(
+                            fb_llm.ainvoke([HumanMessage(content=prompt)]),
+                            timeout=timeout_s,
+                        )
+                        raw_out = (fb_res.content if hasattr(fb_res, "content") else str(fb_res)).strip()
+                        usage = extract_openai_usage(getattr(fb_res, "usage_metadata", None) or getattr(fb_res, "response_metadata", {}).get("token_usage"))
+                        record_usage_background(
+                            request_id=f"{eff_req_id}_rewrite_fallback_openrouter",
+                            conversation_id=session_id,
+                            session_id=session_id,
+                            user_id=user_id,
+                            channel=channel,
+                            capability="llm",
+                            operation=operation,
+                            service_type="llm",
+                            provider="openrouter",
+                            model_id=fb_model,
+                            input_tokens=usage["input_tokens"],
+                            output_tokens=usage["output_tokens"],
+                            provider_cost_usd=usage.get("provider_cost_usd"),
+                            usage_source="provider_exact" if usage["has_usage"] else "estimated",
+                            status="success",
+                            metadata_json=usage["raw_metadata"],
+                        )
+                    except Exception:
+                        pass
 
-        if not rewritten and settings.OPENROUTER_API_KEY and "openrouter" not in str(settings.effective_llm_base_url).lower():
-            try:
-                fallback_model = settings.OPENROUTER_FAST_MODEL or "openai/gpt-4o-mini"
-                fallback_llm = ChatOpenAI(
-                    model=fallback_model,
-                    openai_api_base=settings.OPENROUTER_BASE_URL,
-                    openai_api_key=settings.OPENROUTER_API_KEY,
-                    temperature=0.0
-                )
-                res = await fallback_llm.ainvoke([HumanMessage(content=prompt)])
-                usage = extract_openai_usage(getattr(res, "usage_metadata", None) or getattr(res, "response_metadata", {}).get("token_usage"))
-                cost, is_est = calculate_cost(
-                    model_id=fallback_model,
-                    service_type="llm",
-                    input_tokens=usage["input_tokens"],
-                    output_tokens=usage["output_tokens"],
-                )
-                asyncio.create_task(record_api_usage(
-                    request_id=f"{base_req_id}_rewrite_fallback_openrouter",
-                    conversation_id=session_id,
-                    service_type="llm",
-                    provider="openrouter",
-                    model_id=fallback_model,
-                    input_tokens=usage["input_tokens"],
-                    output_tokens=usage["output_tokens"],
-                    cost_usd=cost,
-                    is_estimated=is_est,
-                    status="success",
-                    metadata_json=usage["raw_metadata"]
-                ))
-                rewritten = res.content.strip() if hasattr(res, "content") else str(res).strip()
-                rewritten = re.sub(r'^["\']|["\']$', '', rewritten).strip()
-                if rewritten.upper() == "SOCIAL":
-                    return {
-                        "rewritten_query": raw,
-                        "route": "social",
-                        "needs_retrieval": False,
-                        "session_id": session_id,
-                        "request_id": base_req_id
-                    }
-                if rewritten:
-                    return {"rewritten_query": rewritten, "session_id": session_id, "request_id": base_req_id}
-            except Exception:
-                pass
-        logger.warning(f"Query rewrite LLM call failed ({e}), falling back to raw query: {raw}")
-        return {"rewritten_query": raw, "session_id": session_id, "request_id": base_req_id}
+    if not raw_out:
+        return "rag", clean_raw, [clean_raw]
+
+    parsed = _parse_decomposition_json(
+        raw_out,
+        clean_raw,
+        preserve_english_primary=preserve_en_primary,
+        max_queries=eff_max_queries,
+    )
+    _DECOMPOSITION_CACHE[cache_key] = (time.monotonic() + _DECOMPOSITION_CACHE_TTL_S, parsed)
+    if len(_DECOMPOSITION_CACHE) > _DECOMPOSITION_CACHE_MAX:
+        _DECOMPOSITION_CACHE.popitem(last=False)
+    return parsed
+
+
+async def rewrite_query_node(state: AgenticVoiceState, config: RunnableConfig | None = None) -> Dict[str, Any]:
+    raw = state.get("raw_query") or state.get("question", "")
+    session_id = (
+        state.get("session_id")
+        or (config.get("configurable", {}).get("thread_id") if config else "")
+        or "default-session"
+    )
+    base_req_id = state.get("request_id") or str(uuid.uuid4())
+
+    # If translate_query_node already completed combined translation+decomposition, zero second LLM call!
+    existing_queries = state.get("search_queries") or []
+    if state.get("query_decomposed") and existing_queries:
+        primary = state.get("rewritten_query") or existing_queries[0]
+        return {
+            "rewritten_query": primary,
+            "search_queries": list(existing_queries),
+            "query_decomposed": True,
+            "session_id": session_id,
+            "request_id": base_req_id,
+        }
+
+    api_key = (
+        config.get("configurable", {}).get("api_key")
+        or config.get("configurable", {}).get("openrouter_key")
+        if config and "configurable" in config
+        else settings.effective_llm_api_key
+    ) or settings.effective_llm_api_key
+
+    base_q = state.get("translated_query") or raw
+    route, primary, queries = await decompose_query_for_retrieval(
+        base_q,
+        history=state.get("messages", []),
+        api_key=api_key,
+        session_id=session_id,
+        user_id=state.get("user_id"),
+        request_id=base_req_id,
+        channel=_node_channel(config),
+        operation="query_rewrite",
+    )
+    if route == "social" and state.get("route") != "rag":
+        return {
+            "rewritten_query": raw,
+            "search_queries": [],
+            "query_decomposed": True,
+            "route": "social",
+            "needs_retrieval": False,
+            "session_id": session_id,
+            "request_id": base_req_id,
+        }
+    return {
+        "rewritten_query": primary or base_q,
+        "search_queries": queries or [base_q],
+        "query_decomposed": True,
+        "session_id": session_id,
+        "request_id": base_req_id,
+    }
 
 async def translate_query_node(state: AgenticVoiceState, config: RunnableConfig | None = None) -> Dict[str, Any]:
     """Translates non-English queries into English for semantic search and BM25 retrieval,
@@ -636,12 +1015,13 @@ async def translate_query_node(state: AgenticVoiceState, config: RunnableConfig 
     )
 
     DOMAIN_CUES_REGEX = re.compile(
-        r'\b(sla|prc|mcit|request|requests|policy|policies|deadline|deadlines|reject|rejection|'
-        r'decline|return|days|urgent|event|events|report|reports|video|videos|design|designs|'
-        r'approval|approvals|service|services|fee|fees|invitation|invitations|agenda|agendas|'
-        r'presentation|presentations|infographic|infographics|photography|coverage|deliverable|deliverables|'
-        r'timeline|prerequisite|prerequisites|requirement|requirements|turnaround|guide|procedure|'
-        r'document|documents|clause|section|sections|appendix|annex|contract|sow)\b',
+        r'\b(sla|policy|policies|rule|rules|request|requests|deadline|deadlines|reject|rejection|'
+        r'decline|declined|return|returns|days|urgent|approval|approvals|service|services|fee|fees|'
+        r'price|pricing|cost|hours|schedule|schedules|timeline|prerequisite|prerequisites|requirement|requirements|'
+        r'turnaround|guide|procedure|procedures|process|document|documents|clause|clauses|section|sections|'
+        r'appendix|annex|exhibit|contract|agreement|report|reports|form|forms|record|records|account|order|'
+        r'detail|details|summary|status|history|condition|conditions|diagnosis|symptoms|medication|treatment|'
+        r'menu|allergen|property|lease|tenant|warranty|ticket|sow)\b',
         re.IGNORECASE
     )
 
@@ -730,42 +1110,8 @@ async def translate_query_node(state: AgenticVoiceState, config: RunnableConfig 
             "request_id": base_req_id,
         }
 
-    # 3. Self-contained English query fast-path (Direct to Qdrant)
-    is_self_contained_english = detected_lang == "en" and (has_domain_cues or has_factual_cues) and (
-        (not has_history or not has_coreference)
-        or (len(domain_matches) >= 1 and has_factual_cues and not re.search(r'^\s*(what\s+about|how\s+about|and\s+its|and\s+their)\b', raw_query, re.IGNORECASE))
-    )
-
-    if is_self_contained_english:
-        logger.info(f"Self-contained English query fast-path [EN -> EN]: '{raw_query}' (bypassing translation LLM)")
-        return {
-            "raw_query": raw_query,
-            "question": raw_query,
-            "translated_query": raw_query,
-            "rewritten_query": raw_query,
-            "route": "rag",
-            "needs_retrieval": True,
-            "router_reasoning": "Self-contained English query with factual/domain cues",
-            "detected_language": detected_lang,
-            "session_id": session_id,
-            "request_id": base_req_id,
-        }
-
-    sys_prompt = (
-        "You are an expert multilingual search query translator and router for an enterprise knowledge base "
-        "(containing SLAs, policies, procedures, services, governance, and operational rules).\n"
-        "Your task: Analyze the user's input (in English, Hindi/Hinglish, Arabic, or any language) and convert it into an effective English search query.\n\n"
-        "1. SOCIAL / CHIT-CHAT ONLY:\n"
-        "If and only if the user's input is purely social pleasantry, greeting, compliment, or conversational closing with NO information/knowledge intent "
-        "(e.g., 'Hello', 'Hi', 'How are you', 'Thank you', 'Thanks', 'Okay noted', 'Great job', 'Bye', 'Shukran', 'Kaise ho', 'Achha laga'), "
-        "output EXACTLY: 'SOCIAL'\n\n"
-        "2. FACTUAL / POLICY / SLA / GENERAL QUERIES:\n"
-        "For ANY question or information request (including policies, rules, rejection conditions, exceptions, approval workflows, timelines, SLAs, deliverables, services, or contacts):\n"
-        "- Translate the core query into concise, high-recall English search keywords suitable for semantic vector and BM25 retrieval.\n"
-        "- Preserve key entities, concepts, and target attributes (e.g., 'request rejection conditions reasons for rejecting request', 'emergency task SLA response completion time').\n"
-        "- Output ONLY the English search keywords or 'SOCIAL'. Never output explanations, quotes, or conversational answers."
-    )
-
+    # 3. Single-pass combined translation + coreference + 2-3 sub-query decomposition
+    # (Skip only for literal ID/section-code lookups or local-CPU fast pass when decomposed already)
     api_key = (
         config.get("configurable", {}).get("api_key")
         or config.get("configurable", {}).get("openrouter_key")
@@ -773,216 +1119,158 @@ async def translate_query_node(state: AgenticVoiceState, config: RunnableConfig 
         else settings.effective_llm_api_key
     ) or settings.effective_llm_api_key
 
-    translated_text = None
-
-    # 0. Local LLM bypass: qwen3-embedding:0.6b, BAAI/bge-reranker-v2-m3, and qwen3.5:4b are natively multilingual
-    if settings.effective_llm_provider == "local":
-        logger.info(f"Query Router [Local LLM]: Skipping cloud translation for '{raw_query}' (natively multilingual)")
-        translated_text = raw_query
-
-    # 1. High-speed Gemini Flash path (if configured)
     user_id = state.get("user_id")
     channel = _node_channel(config)
-    if settings.effective_llm_provider == "gemini" and _GENAI_AVAILABLE and settings.GEMINI_API_KEY:
-        t_tr0 = time.perf_counter()
-        try:
-            client = genai.Client(api_key=settings.GEMINI_API_KEY)
-            tr_model = settings.GEMINI_FAST_MODEL or "gemini-3.1-flash-lite"
-            res = await client.aio.models.generate_content(
-                model=tr_model,
-                contents=f"Extract search entity and keywords for: {raw_query}",
-                config=types.GenerateContentConfig(
-                    system_instruction=sys_prompt,
-                    temperature=0.0
-                )
-            )
-            if res.text:
-                translated_text = res.text.strip().strip('"').strip("'")
-            usage = extract_gemini_usage(res)
-            record_usage_background(
-                request_id=f"{base_req_id}_translate",
-                session_id=session_id,
-                user_id=user_id,
-                channel=channel,
-                capability="llm",
-                operation="intent_router",
-                provider="gemini",
-                model_id=tr_model,
-                input_tokens=usage["input_tokens"] if usage["has_usage"] else max(1, (len(sys_prompt) + len(raw_query)) // 4),
-                output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(translated_text or "") // 4),
-                cached_tokens=usage.get("cached_tokens", 0),
-                thinking_tokens=usage.get("thinking_tokens", 0),
-                usage_source="provider_exact" if usage["has_usage"] else "estimated",
-                latency_ms=(time.perf_counter() - t_tr0) * 1000,
-                metadata_json=usage["raw_metadata"],
-            )
-        except Exception as e:
-            logger.warning(f"Gemini Flash query translation failed ({e}), using OpenAI/CheaperInference fallback...")
-            record_usage_background(
-                request_id=f"{base_req_id}_translate_err",
-                session_id=session_id,
-                user_id=user_id,
-                channel=channel,
-                capability="llm",
-                operation="intent_router",
-                provider="gemini",
-                model_id=settings.GEMINI_FAST_MODEL or "gemini-3.1-flash-lite",
-                status="failed",
-                error_message=str(e),
-                latency_ms=(time.perf_counter() - t_tr0) * 1000,
-            )
 
-    # 2. OpenAI / CheaperInference routing path
-    if not translated_text:
-        t_tr1 = time.perf_counter()
-        try:
-            tr_model = settings.effective_fast_model
-            llm = ChatOpenAI(
-                model=tr_model,
-                openai_api_base=settings.effective_llm_base_url,
-                openai_api_key=api_key or settings.effective_llm_api_key,
-                temperature=0.0,
-            )
-            response = await llm.ainvoke([
-                SystemMessage(content=sys_prompt),
-                HumanMessage(content=raw_query)
-            ])
-            translated_text = response.content.strip().strip('"').strip("'") if hasattr(response, "content") else str(response).strip()
-            usage = extract_openai_usage(response)
-            record_usage_background(
-                request_id=f"{base_req_id}_translate",
-                session_id=session_id,
-                user_id=user_id,
-                channel=channel,
-                capability="llm",
-                operation="intent_router",
-                provider=_resolve_llm_provider_name(),
-                model_id=tr_model,
-                input_tokens=usage["input_tokens"] if usage["has_usage"] else max(1, (len(sys_prompt) + len(raw_query)) // 4),
-                output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(translated_text or "") // 4),
-                cached_tokens=usage.get("cached_tokens", 0),
-                thinking_tokens=usage.get("thinking_tokens", 0),
-                provider_cost_usd=usage.get("provider_cost_usd"),
-                usage_source="provider_exact" if usage["has_usage"] else "estimated",
-                latency_ms=(time.perf_counter() - t_tr1) * 1000,
-                metadata_json=usage["raw_metadata"],
-            )
-        except Exception as e:
-            logger.warning(f"Fast LLM translation call failed ({e}), checking fallback...")
-            if settings.CHEAPER_INFERENCE_API_KEY and "cheaperinference" not in str(settings.effective_llm_base_url).lower():
-                t_tr2 = time.perf_counter()
-                try:
-                    fallback_model = settings.CHEAPER_INFERENCE_MODEL or "gemini-3.1-flash-lite"
-                    fallback_llm = ChatOpenAI(
-                        model=fallback_model,
-                        openai_api_base=settings.CHEAPER_INFERENCE_BASE_URL,
-                        openai_api_key=settings.CHEAPER_INFERENCE_API_KEY,
-                        temperature=0.0,
-                    )
-                    fb_res = await fallback_llm.ainvoke([
-                        SystemMessage(content=sys_prompt),
-                        HumanMessage(content=raw_query)
-                    ])
-                    translated_text = fb_res.content.strip().strip('"').strip("'") if hasattr(fb_res, "content") else str(fb_res).strip()
-                    usage = extract_openai_usage(fb_res)
-                    record_usage_background(
-                        request_id=f"{base_req_id}_translate_fb_cheaper",
-                        session_id=session_id,
-                        user_id=user_id,
-                        channel=channel,
-                        capability="llm",
-                        operation="intent_router",
-                        provider="cheaperinference",
-                        model_id=fallback_model,
-                        input_tokens=usage["input_tokens"] if usage["has_usage"] else max(1, len(raw_query) // 4),
-                        output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(translated_text or "") // 4),
-                        cached_tokens=usage.get("cached_tokens", 0),
-                        thinking_tokens=usage.get("thinking_tokens", 0),
-                        provider_cost_usd=usage.get("provider_cost_usd"),
-                        usage_source="provider_exact" if usage["has_usage"] else "estimated",
-                        latency_ms=(time.perf_counter() - t_tr2) * 1000,
-                        metadata_json=usage["raw_metadata"],
-                    )
-                except Exception as fb_err:
-                    logger.warning(f"CheaperInference fallback translation also failed: {fb_err}")
+    if is_literal_code_lookup(raw_query) and detected_lang == "en":
+        clean_lit = expand_query_for_retrieval(raw_query)
+        logger.info(f"Literal code lookup fast-path [EN -> EN]: '{raw_query}'")
+        return {
+            "raw_query": raw_query,
+            "question": raw_query,
+            "translated_query": clean_lit,
+            "rewritten_query": clean_lit,
+            "search_queries": [clean_lit],
+            "query_decomposed": True,
+            "route": "rag",
+            "needs_retrieval": True,
+            "router_reasoning": "Literal code/section lookup",
+            "detected_language": detected_lang,
+            "session_id": session_id,
+            "request_id": base_req_id,
+        }
 
-            if not translated_text and settings.OPENROUTER_API_KEY and "openrouter" not in str(settings.effective_llm_base_url).lower():
-                t_tr3 = time.perf_counter()
-                try:
-                    fallback_model = settings.OPENROUTER_FAST_MODEL or "openai/gpt-4o-mini"
-                    fallback_llm = ChatOpenAI(
-                        model=fallback_model,
-                        openai_api_base=settings.OPENROUTER_BASE_URL,
-                        openai_api_key=settings.OPENROUTER_API_KEY,
-                        temperature=0.0,
-                    )
-                    fb_res = await fallback_llm.ainvoke([
-                        SystemMessage(content=sys_prompt),
-                        HumanMessage(content=raw_query)
-                    ])
-                    translated_text = fb_res.content.strip().strip('"').strip("'") if hasattr(fb_res, "content") else str(fb_res).strip()
-                    usage = extract_openai_usage(fb_res)
-                    record_usage_background(
-                        request_id=f"{base_req_id}_translate_fb_openrouter",
-                        session_id=session_id,
-                        user_id=user_id,
-                        channel=channel,
-                        capability="llm",
-                        operation="intent_router",
-                        provider="openrouter",
-                        model_id=fallback_model,
-                        input_tokens=usage["input_tokens"] if usage["has_usage"] else max(1, len(raw_query) // 4),
-                        output_tokens=usage["output_tokens"] if usage["has_usage"] else max(1, len(translated_text or "") // 4),
-                        cached_tokens=usage.get("cached_tokens", 0),
-                        thinking_tokens=usage.get("thinking_tokens", 0),
-                        provider_cost_usd=usage.get("provider_cost_usd"),
-                        usage_source="provider_exact" if usage["has_usage"] else "estimated",
-                        latency_ms=(time.perf_counter() - t_tr3) * 1000,
-                        metadata_json=usage["raw_metadata"],
-                    )
-                except Exception as fb_err:
-                    logger.warning(f"OpenRouter fallback translation also failed: {fb_err}")
+    decomp_route, primary_q, search_queries = await decompose_query_for_retrieval(
+        raw_query,
+        history=history_msgs,
+        api_key=api_key,
+        session_id=session_id,
+        user_id=user_id,
+        request_id=base_req_id,
+        channel=channel,
+        operation="intent_router",
+    )
 
-    route = "rag"
-    needs_retrieval = True
-    if translated_text:
-        clean_upper = translated_text.strip().upper()
-        if clean_upper in ("SOCIAL", "ROUTE=SOCIAL"):
-            logger.info(f"Query Router: Translation LLM returned '{translated_text}' -> route='social', needs_retrieval=False")
-            route = "social"
-            needs_retrieval = False
-            final_translated = raw_query
-        elif clean_upper in ("N/A", "NONE", "NULL") or not translated_text.strip():
-            logger.info(f"Query Router: Translation returned '{translated_text}' -> fallback to raw query with RAG retrieval enabled")
-            route = "rag"
-            needs_retrieval = True
-            final_translated = raw_query
-        else:
-            final_translated = translated_text
-    else:
-        final_translated = raw_query
+    if decomp_route == "social" and not has_domain_cues and not has_factual_cues:
+        logger.info(f"Query Router: Combined analyzer returned social -> route='social' ('{raw_query}')")
+        return {
+            "raw_query": raw_query,
+            "question": raw_query,
+            "translated_query": raw_query,
+            "rewritten_query": raw_query,
+            "search_queries": [],
+            "query_decomposed": True,
+            "route": "social",
+            "needs_retrieval": False,
+            "citations": [],
+            "router_reasoning": "Combined analyzer detected social intent",
+            "detected_language": detected_lang,
+            "session_id": session_id,
+            "request_id": base_req_id,
+        }
 
-    logger.info(f"Query Translation [{detected_lang.upper()} -> EN]: '{raw_query}' -> '{final_translated}' (route='{route}', needs_retrieval={needs_retrieval})")
-
-    res_dict = {
+    final_translated = primary_q or expand_query_for_retrieval(raw_query)
+    final_queries = search_queries if search_queries else [final_translated]
+    logger.info(
+        f"Query Translation & Decomposition [{detected_lang.upper()} -> EN]: '{raw_query}' -> "
+        f"primary='{final_translated}', sub_queries={final_queries}"
+    )
+    return {
         "raw_query": raw_query,
         "question": raw_query,
         "translated_query": final_translated,
         "rewritten_query": final_translated,
-        "route": route,
-        "needs_retrieval": needs_retrieval,
-        "router_reasoning": (
-            f"Local LLM mode: direct multilingual query passthrough (detected_lang={detected_lang})"
-            if settings.effective_llm_provider == "local"
-            else f"Processed via router (detected_lang={detected_lang})"
-        ),
+        "search_queries": final_queries,
+        "query_decomposed": True,
+        "route": "rag",
+        "needs_retrieval": True,
+        "router_reasoning": f"Combined translation & multi-query decomposition (detected_lang={detected_lang})",
         "detected_language": detected_lang,
         "session_id": session_id,
         "request_id": base_req_id,
     }
-    if not needs_retrieval or route != "rag":
-        res_dict["citations"] = []
-    return res_dict
+
+def _extract_uncovered_cross_refs(
+    hop1_docs: List[Dict[str, Any]],
+) -> List[Tuple[str, str, str, str]]:
+    """Detect mandatory-cue cross-references inside Hop-1 chunks not already present in Hop-1.
+
+    Returns list of (doc_family_id, source_file, ref_kind, ref_id) ordered by originating chunk score.
+    """
+    if not hop1_docs:
+        return []
+
+    covered_by_fam: Dict[str, set] = {}
+    for d in hop1_docs:
+        fam_key = str(d.get("doc_family_id") or d.get("source_file") or "").strip()
+        sec_str = f"{d.get('section_path') or ''} {d.get('source_locator') or ''}".lower()
+        heading_lines = [
+            ln.strip()
+            for ln in str(d.get("text") or "").splitlines()[:6]
+            if re.match(r"^\s*(?:\[[^\]]+\]|#{1,6}\s+.+)$", ln)
+        ]
+        comb = f"{sec_str}\n" + "\n".join(heading_lines).lower()
+        cov = covered_by_fam.setdefault(fam_key, set())
+        for m_cov in re.finditer(
+            r"\b(section|clause|appendix|annex|schedule|exhibit|article|part|table|attachment)\s+([a-z0-9]+(?:\.[a-z0-9]+)*)\b",
+            comb,
+            re.IGNORECASE,
+        ):
+            cov.add(f"{m_cov.group(1).lower()} {m_cov.group(2).lower()}")
+
+    refs: List[Tuple[str, str, str, str]] = []
+    seen_refs = set()
+    for d in hop1_docs:
+        fam_id = str(d.get("doc_family_id") or "").strip()
+        src_file = str(d.get("source_file") or "").strip()
+        fam_key = fam_id or src_file
+        if not fam_key:
+            continue
+        cov_set = covered_by_fam.get(fam_key, set())
+        text_val = str(d.get("text") or "")
+        for m in _XREF_CUE_RX.finditer(text_val):
+            ref_kind = m.group(1).strip()
+            ref_id = m.group(2).strip()
+            norm_ref = f"{ref_kind.lower()} {ref_id.lower()}"
+            if norm_ref in cov_set:
+                continue
+            dedup_k = (fam_key, norm_ref)
+            if dedup_k in seen_refs:
+                continue
+            seen_refs.add(dedup_k)
+            refs.append((fam_id, src_file, ref_kind, ref_id))
+    return refs
+
+
+def _match_toc_entry(
+    toc_entries: List[Dict[str, Any]],
+    ref_kind: str,
+    ref_id: str,
+) -> Optional[Dict[str, str]]:
+    """Find a matching section entry in a document's toc_json for e.g. 'Appendix Z' or 'Section 4.2'."""
+    if not toc_entries:
+        return None
+    target_rx = re.compile(
+        rf"\b{re.escape(ref_kind)}\s+{re.escape(ref_id)}\b",
+        re.IGNORECASE,
+    )
+    fallback_num_rx = (
+        re.compile(rf"(?:^|\b){re.escape(ref_id)}(?:\b|$)", re.IGNORECASE)
+        if ("." in ref_id or ref_kind.lower() in ("appendix", "annex", "schedule", "exhibit"))
+        else None
+    )
+    for entry in toc_entries:
+        sec = str(entry.get("section_path") or "")
+        loc = str(entry.get("source_locator") or "")
+        if target_rx.search(sec) or target_rx.search(loc):
+            return {"section_path": sec, "source_locator": loc}
+    if fallback_num_rx is not None:
+        for entry in toc_entries:
+            sec = str(entry.get("section_path") or "")
+            if fallback_num_rx.search(sec):
+                return {"section_path": sec, "source_locator": str(entry.get("source_locator") or "")}
+    return None
+
 
 async def retrieve_node(state: AgenticVoiceState, config: RunnableConfig | None = None) -> Dict[str, Any]:
     t0 = time.perf_counter()
@@ -1007,28 +1295,8 @@ async def retrieve_node(state: AgenticVoiceState, config: RunnableConfig | None 
         or state.get("raw_query")
         or state.get("question", "")
     )
-    search_query = query
-    # Expand emergency/critical/urgent SLA synonyms so all match domain priority tables (excluding escalation / decline)
-    if re.search(r'\b(emergency|urgent|critical)\b', search_query, re.IGNORECASE):
-        if (
-            not re.search(r'\bpriority\b', search_query, re.IGNORECASE)
-            and not re.search(r'\b(reject|decline)\b', search_query, re.IGNORECASE)
-            and not re.search(r'\b(escalat|complaint)', search_query, re.IGNORECASE)
-        ):
-            search_query = f"{search_query} urgent emergency critical priority classification direct task project response time completion same day"
-
-    # Expand escalation queries to target Section 5 procedures and levels
-    if re.search(r'\b(escalat\w*|complaint\w*)\b', search_query, re.IGNORECASE):
-        search_query = f"{search_query} section 5 escalation procedures internal management levels level 1 team lead level 2 section head level 3 director"
-
-    # Expand colloquial voice queries:
-    # 1. "rejection" / "reject" -> expand with "decline declined returned grounds under section 4.5 section 4.1"
-    if re.search(r'\b(rejection|reject|rejected|declined?)\b', search_query, re.IGNORECASE):
-        search_query = f"{search_query} decline declined returned grounds under section 4.5 section 4.1"
-
-    # 2. "not complete ... on time" / "cannot complete" / "delay" -> expand with "missed deadline delay breach escalation expiration"
-    if re.search(r'(not\s+complete|cannot\s+complete|can\'t\s+complete|could\s+not\s+complete|delay|delayed|delaying|late\s+delivery|missed\s+deadline)', search_query, re.IGNORECASE):
-        search_query = f"{search_query} missed deadline delay breach escalation expiration"
+    clean_primary = expand_query_for_retrieval(query)
+    raw_queries = [expand_query_for_retrieval(q) for q in (state.get("search_queries") or []) if expand_query_for_retrieval(q)]
 
     technical_error = None
     user_role = (state.get("user_role") or "user").strip().lower()
@@ -1046,17 +1314,42 @@ async def retrieve_node(state: AgenticVoiceState, config: RunnableConfig | None 
     results: List[Dict[str, Any]] = []
     max_score = 0.0
 
+    is_voice_turn = bool((config.get("configurable", {}) if config else {}).get("is_voice", False))
+    response_mode = (config.get("configurable", {}) if config else {}).get("response_mode")
+    is_text_mode = response_mode == "text"
+    top_k_hop1 = 6 if is_text_mode else 4
+    is_local_llm = bool(
+        settings.is_local_voice_runtime if is_voice_turn else settings.is_local_text_runtime
+    )
+
     cache_key = build_auth_scoped_cache_key(
         user_role=user_role,
-        query=search_query,
-        extra=f"prov={settings.effective_llm_provider}|th={active_threshold}|floor={active_chunk_floor}",
+        query="||".join(raw_queries) if raw_queries else clean_primary,
+        extra=f"prov={settings.effective_llm_provider}|local={int(is_local_llm)}|th={active_threshold}|floor={active_chunk_floor}|k={top_k_hop1}",
     )
     cached_hit = get_cached_rag_result(cache_key)
     if isinstance(cached_hit, tuple) and len(cached_hit) == 2:
         results, max_score = cached_hit
         logger.info(f"[PERF][retrieve_node] Auth-scoped cache HIT (role={user_role}, hits={len(results)})")
 
-    # In local / offline mode, use OfflineRAGPipeline (local Qdrant + BM25 + qwen3-embedding:0.6b + reranker)
+    # If retrieve_node was invoked directly without pre-populated search_queries (e.g. direct node call/tests),
+    # decompose once on cache miss unless it is a literal code lookup.
+    if not raw_queries:
+        if cached_hit is None and clean_primary and not is_literal_code_lookup(clean_primary):
+            _, decomp_prim, decomp_qs = await decompose_query_for_retrieval(
+                clean_primary,
+                history=state.get("messages", []),
+                session_id=session_id,
+                user_id=state.get("user_id"),
+                request_id=base_req_id,
+                channel=_node_channel(config),
+                operation="query_rewrite",
+            )
+            clean_primary = decomp_prim or clean_primary
+            raw_queries = decomp_qs or [clean_primary]
+        else:
+            raw_queries = [clean_primary] if clean_primary else []
+
     _tel_tok = set_telemetry_context(
         session_id=session_id,
         user_id=state.get("user_id"),
@@ -1081,9 +1374,10 @@ async def retrieve_node(state: AgenticVoiceState, config: RunnableConfig | None 
                 )
                 offline_chunks = await pipeline.retrieve(
                     rag_cfg,
-                    search_query,
+                    clean_primary,
                     user_role=user_role,
                     allowed_visibilities=allowed_vis,
+                    is_local_llm=is_local_llm,
                 )
                 if offline_chunks:
                     results = [
@@ -1092,6 +1386,11 @@ async def retrieve_node(state: AgenticVoiceState, config: RunnableConfig | None 
                             "text": c.text,
                             "score": c.score,
                             "source_file": c.doc_title or "Local Knowledge Base",
+                            "display_name": c.display_name or c.doc_title or "Local Knowledge Base",
+                            "doc_version": int(getattr(c, "doc_version", 1) or 1),
+                            "source_locator": getattr(c, "source_locator", "") or c.section_title or "General",
+                            "effective_date": getattr(c, "effective_date", "") or "",
+                            "doc_family_id": getattr(c, "doc_family_id", "") or "",
                             "section_title": c.section_title or "General",
                         }
                         for c in offline_chunks
@@ -1100,19 +1399,86 @@ async def retrieve_node(state: AgenticVoiceState, config: RunnableConfig | None 
                     logger.info(f"[retrieve_node] OfflineRAGPipeline retrieved {len(results)} chunks (max_score={max_score:.3f})")
             except Exception as e:
                 logger.warning(
-                    f"[retrieve_node] OfflineRAGPipeline query failed ({type(e).__name__}: {e}). Falling back to search_qdrant."
+                    f"[retrieve_node] OfflineRAGPipeline query failed ({type(e).__name__}: {e}). Falling back to multi_query_search_qdrant."
                 )
 
         if not results and not technical_error and cached_hit is None:
             try:
                 results, max_score = await search_qdrant(
-                    query=search_query,
-                    top_k=4,
+                    query=clean_primary,
+                    queries=raw_queries or [clean_primary],
+                    top_k=top_k_hop1,
                     min_score_threshold=active_threshold,
                     chunk_floor=active_chunk_floor,
                     user_role=user_role,
                     allowed_visibilities=allowed_vis,
+                    is_local_llm=is_local_llm,
+                    primary_query=clean_primary,
                 )
+
+                # Bounded Hop-2 Cross-Reference Retrieval (hard-capped at 1 follow-up hop = 2 hops total)
+                # Strictly scoped to the originating Hop-1 chunk's doc_family_id + identical RBAC/privacy gates.
+                if results and max_score >= active_threshold and settings.effective_llm_provider != "local":
+                    uncovered_refs = _extract_uncovered_cross_refs(results)
+                    if uncovered_refs:
+                        from app.core.database import get_documents_toc_map
+                        ref_idents = list({r[0] for r in uncovered_refs if r[0]} | {r[1] for r in uncovered_refs if r[1]})
+                        toc_map = await get_documents_toc_map(
+                            ref_idents,
+                            allowed_visibilities=allowed_vis,
+                            is_local_llm=is_local_llm,
+                        )
+                        chosen_ref = None
+                        chosen_toc = None
+                        for ref_fam, ref_src, ref_kind, ref_id in uncovered_refs:
+                            if not ref_fam:
+                                continue
+                            toc_entries = toc_map.get(ref_fam) or toc_map.get(ref_src) or []
+                            matched_toc = _match_toc_entry(toc_entries, ref_kind, ref_id)
+                            if matched_toc is not None:
+                                chosen_ref = (ref_fam, ref_src, ref_kind, ref_id)
+                                chosen_toc = matched_toc
+                                break
+                        if chosen_ref is None:
+                            for ref_fam, ref_src, ref_kind, ref_id in uncovered_refs:
+                                if ref_fam:
+                                    chosen_ref = (ref_fam, ref_src, ref_kind, ref_id)
+                                    break
+
+                        if chosen_ref is not None:
+                            ref_fam, ref_src, ref_kind, ref_id = chosen_ref
+                            toc_sec = (chosen_toc or {}).get("section_path", "")
+                            hop2_query = f"{ref_kind} {ref_id} {toc_sec}".strip()
+                            hop2_floor = active_chunk_floor if active_chunk_floor is not None else settings.RERANKER_CHUNK_FLOOR
+                            hop2_docs, _ = await multi_query_search_qdrant(
+                                queries=[hop2_query],
+                                top_k=3,
+                                min_score_threshold=hop2_floor,
+                                chunk_floor=hop2_floor,
+                                user_role=user_role,
+                                allowed_visibilities=allowed_vis,
+                                is_local_llm=is_local_llm,
+                                primary_query=hop2_query,
+                                doc_family_ids=[ref_fam],
+                            )
+                            if hop2_docs:
+                                seen_keys = {(str(d.get("id", "")), d.get("chunk_index")) for d in results}
+                                added = 0
+                                for hd in hop2_docs:
+                                    hk = (str(hd.get("id", "")), hd.get("chunk_index"))
+                                    if hk not in seen_keys:
+                                        seen_keys.add(hk)
+                                        results.append(hd)
+                                        added += 1
+                                if added:
+                                    max_keep = 8 if is_text_mode else 5
+                                    results.sort(key=lambda x: x.get("score", 0.0), reverse=True)
+                                    results = results[:max_keep]
+                                    logger.info(
+                                        f"[retrieve_node][Hop-2] Merged {added} doc-scoped cross-ref chunks "
+                                        f"(family={ref_fam}, ref='{ref_kind} {ref_id}')"
+                                    )
+
                 set_cached_rag_result(cache_key, (results, max_score))
             except QdrantUnavailableError as e:
                 logger.error(f"[retrieve_node] Qdrant unavailable: {e}")
@@ -1175,7 +1541,7 @@ async def retrieve_node(state: AgenticVoiceState, config: RunnableConfig | None 
                 "source_file": str(r.get("source_file", "Knowledge Base")),
                 "text": str(r.get("text", ""))[:400]
             }
-            for r in results[:4]
+            for r in results
         ]
         try:
             if asyncio.iscoroutinefunction(citations_cb):
@@ -1259,6 +1625,15 @@ async def generate_answer_node(state: AgenticVoiceState, config: RunnableConfig 
     docs_to_use = []
     context_str = ""
     if not is_conversational_route and is_context_relevant and retrieved_docs:
+        def _format_source_stamp(doc: Dict[str, Any]) -> str:
+            disp = doc.get("display_name") or doc.get("source_file", "Knowledge Base")
+            ver = doc.get("doc_version", 1)
+            loc = doc.get("source_locator") or doc.get("section_title") or (
+                f"Chunk {doc.get('chunk_index', 0)}" if doc.get("chunk_index") is not None else "Excerpt"
+            )
+            upd = doc.get("effective_date") or "N/A"
+            return f"[Source: {disp} | v{ver} | {loc} | Updated: {upd}]"
+
         # Cap local prompt context to top 4 chunks and truncate to ~480 chars (~120 tokens) each to optimize TTFT
         if settings.effective_llm_provider == "local":
             docs_to_use = retrieved_docs[:4]
@@ -1267,19 +1642,24 @@ async def generate_answer_node(state: AgenticVoiceState, config: RunnableConfig 
                 chunk_raw = normalize_context_chunk(doc.get("text", "")).strip()
                 if len(chunk_raw) > 480:
                     chunk_raw = chunk_raw[:480].rstrip() + "..."
-                formatted_chunks.append(f"[{idx}]\n{chunk_raw}")
+                formatted_chunks.append(f"[{idx}] {_format_source_stamp(doc)}\n{chunk_raw}")
             context_str = "\n\n".join(formatted_chunks)
         elif is_text_mode:
             docs_to_use = retrieved_docs
             context_str = "\n\n".join(
                 [
-                    f"[{idx}] (Source: {doc.get('source_file', 'Knowledge Base')})\n{normalize_context_chunk(doc.get('text', ''))}"
+                    f"[{idx}] {_format_source_stamp(doc)}\n{normalize_context_chunk(doc.get('text', ''))}"
                     for idx, doc in enumerate(docs_to_use, 1)
                 ]
             )
         else:
             docs_to_use = retrieved_docs
-            context_str = "\n\n".join([f"[{doc.get('id', 'doc')}]\n{normalize_context_chunk(doc.get('text', ''))}" for doc in docs_to_use])
+            context_str = "\n\n".join(
+                [
+                    f"[{doc.get('id', 'doc')}] {_format_source_stamp(doc)}\n{normalize_context_chunk(doc.get('text', ''))}"
+                    for doc in docs_to_use
+                ]
+            )
     elif not is_conversational_route:
         context_str = "(No relevant documents found in knowledge base for this query.)"
 
@@ -1328,13 +1708,23 @@ async def generate_answer_node(state: AgenticVoiceState, config: RunnableConfig 
         )
 
     # For Hindi/Urdu, pre-clean query if in Arabic/Urdu/Devanagari script so LLM sees Roman Latin script
-    clean_query = await romanize_script(query, api_key=api_key) if detected_lang == "hi" else query
-
-    agent_persona = (
-        settings.get_agent_persona_prompt()
-        if hasattr(settings, "get_agent_persona_prompt")
-        else "You are VoiceRag Assistant, an enterprise AI voice assistant. You speak naturally like a helpful colleague on a phone call."
+    clean_query = (
+        await romanize_script(
+            query,
+            api_key=api_key,
+            session_id=session_id,
+            user_id=user_id,
+            request_id=base_req_id,
+            channel=channel,
+        )
+        if detected_lang == "hi"
+        else query
     )
+
+    from app.core.persona_compiler import AgentPersona, compile_system_prompt
+
+    persona_obj = AgentPersona.from_settings(settings)
+    channel_type = "text" if is_text_mode else "voice"
 
     wants_detailed_text = bool(
         is_text_mode
@@ -1346,19 +1736,12 @@ async def generate_answer_node(state: AgenticVoiceState, config: RunnableConfig 
     )
 
     if is_conversational_route:
-        if is_text_mode:
-            channel_rules = (
-                "2. TEXT CHAT FORMATTING:\n"
-                "   - Respond clearly, naturally, and thoroughly in 1-4 sentences (do not truncate helpful explanations).\n"
-                "   - Keep tone warm, clear, and concise."
-            )
-        else:
-            channel_rules = (
-                "2. VOICE CONSTRAINTS:\n"
-                "   - Strictly 1 to 2 short, conversational sentences (under 35 words total).\n"
-                "   - ABSOLUTE PROHIBITION: Never use bullet points, numbered lists, asterisks, bolding, or markdown. Speak as a human speaks on a phone call."
-            )
-        sys_prompt = f"""{agent_persona}
+        compiled_core = compile_system_prompt(
+            persona_obj,
+            channel_type,
+            is_conversational_route=True,
+        )
+        sys_prompt = f"""{compiled_core}
 
 CRITICAL OPERATING RULES (CONVERSATIONAL MODE - ROUTE: {route.upper()}):
 
@@ -1369,95 +1752,34 @@ CRITICAL OPERATING RULES (CONVERSATIONAL MODE - ROUTE: {route.upper()}):
    - SOCIAL TURNS: If the user greets you, asks how you are doing, compliments you, or jokes with you, reply with genuine conversational charm and personality.
    - GENERAL / OFF-TOPIC REASONING: If the user asks general everyday questions outside company services (such as weather, baking recipes, sports, or external events), politely explain in one warm sentence that you couldn't find that in our knowledge base as your focus is on company services and documentation.
 
-{channel_rules}
-
-3. DYNAMIC LANGUAGE MIRRORING:
+2. DYNAMIC LANGUAGE MIRRORING:
 {language_directive}"""
         user_turn_text = clean_query
 
     elif settings.effective_llm_provider == "local":
-        length_rule = (
-            (
-                "Provide a thorough, detailed breakdown covering all relevant details from the context."
-                if wants_detailed_text
-                else "Keep the response under ~800 characters (~130 words) total; keep simple single-fact questions even shorter (1–2 sentences). Start with a 1-2 sentence direct answer followed by 3-5 tight bullet points (1-2 lines each), combining overlapping facts instead of dropping details. Treat the length limit as a soft target—preserving mandatory exceptions, conditions, scope limits, or caveats always takes priority over brevity. Skip filler intros and closing summaries."
-            )
-            if is_text_mode
-            else "Keep answers strictly to 2–3 concise sentences (under 60 words)."
-        )
-        sys_prompt = (
-            "Answer using ONLY the provided context. "
-            "Reply in the exact same language/script as the user (English, Hinglish, or Arabic). "
-            "Cite [1], [2], etc. after factual claims. "
-            f"{length_rule} "
-            "If not in context, say so."
+        sys_prompt = compile_system_prompt(
+            persona_obj,
+            channel_type,
+            wants_detailed_text=wants_detailed_text,
+            compact=True,
         )
         
         q_for_local = clean_query
-        if re.search(r'\b(escalat\w*)\b', clean_query, re.IGNORECASE):
-            q_for_local = re.sub(r'\b(emergency|urgent)\s+escalation\b', 'escalation', q_for_local, flags=re.IGNORECASE)
-            
         user_turn_text = f"Context:\n{context_str}\n\nQuestion: {q_for_local}"
-        
+
         query_words = set(re.findall(r'\b[a-zA-Z]+\b', (query or "").lower()))
         hinglish_markers = {"kya", "hai", "he", "kaise", "kab", "kis", "me", "mein", "nahi", "karna", "sakti", "hota"}
-
-        if re.search(r'\b(escalat\w*)\b', clean_query, re.IGNORECASE):
-            user_turn_text += "\n(Note: Detail the internal management escalation levels from context: Level 1 Team Lead, Level 2 Section Head, and Level 3 PRC Director.)"
-        elif re.search(r'\b(urgent|emergency)\b', clean_query, re.IGNORECASE) and re.search(r'\b(response|time|sla)\b', clean_query, re.IGNORECASE):
-            user_turn_text += "\n(Note: State the response time of <= 2 hours and same day completion for Direct Tasks from context.)"
-        elif re.search(r'\b(reject\w*|decline\w*)\b', clean_query, re.IGNORECASE) or bool(query_words & {"reject", "rejecting", "rejects", "khariz"}):
-            user_turn_text += "\n(Note: Answer in Hinglish mentioning all 4 decline grounds: 1) service not delivered by PRC, 2) lead time not met without compressed delivery, 3) major event conflict, and 4) outside MCIT approved direction.)"
 
         if detected_lang == "hi" or bool(query_words & hinglish_markers):
             detected_lang = "hi"
             user_turn_text += "\nIMPORTANT: The user asked in Hinglish. Write your entire answer in natural Hinglish (Hindi in Latin script), NOT pure English."
     else:
-        if is_text_mode:
-            if wants_detailed_text:
-                rag_format_rules = """2. DETAILED TEXT WORKSPACE PRESENTATION (USER REQUESTED FULL DETAIL):
-   - COMPLETENESS IS MANDATORY: Answer EVERY part of the user's question thoroughly using all relevant facts, timelines, routing steps, escalation levels, coverage rules, prerequisites, and exceptions in the retrieved context.
-   - STRUCTURE FOR READABILITY: Use clear, concise prose and clean Markdown formatting (`**bold**` key numbers/headings and `-` bullet points when presenting multiple policies, tiers, or steps). Skip repetitive filler intros or closing summaries.
-   - Stay accurate and directly grounded—include only facts supported by the provided Context."""
-            else:
-                rag_format_rules = """2. CONCISE TEXT WORKSPACE PRESENTATION:
-   - LENGTH TARGET: Aim for under ~800 characters (~130 words) total; keep simple single-fact questions even shorter (1–2 sentences). Treat this as a soft target—preserving mandatory exceptions, conditions, scope limits, or caveats always takes priority over the character target.
-   - EXACT STRUCTURE:
-     1) Opening (1–2 short sentences): Direct core answer, key timelines, or metrics.
-     2) Body (3–5 tight bullets using `- `, max 1–2 short lines each): Distinct conditions, rules, steps, section/policy references, or exceptions.
-   - ZERO REPETITION & ZERO FILLER: Never write intro preambles ("Based on...", "Here are..."), section headers (`###`), horizontal rules (`---`), closing summaries, OR repeat facts already stated in the opening sentences.
-   - INFORMATION PRESERVATION (CRITICAL): Never drop exact numbers, deadlines, timelines, section/policy references, mandatory requirements, scope limits, or conditional exceptions/caveats from the retrieved context. Combine overlapping facts into tight bullets instead of omitting distinctions.
-   - Stay accurate and directly grounded—include only facts supported by the provided Context."""
-            rag_format_rules += """
-
-3. STRICT GROUNDING & FALLBACK REASONING:
-   - When factual context is present, your factual knowledge is grounded in the provided Context.
-   - If no relevant documents are found in the context:
-     a) First check CONVERSATION HISTORY. If the user is asking to clarify, follow up on, or translate a previous turn, answer using the conversation history.
-     b) If the user is asking a brand-new factual question about documents or policies not present in context or history, warmly and politely state that you could not find that specific detail in the uploaded knowledge base, and invite them to ask about related topics.
-   - Never hallucinate unstated policy numbers or deadlines.
-
-4. INLINE SOURCE CITATIONS:
-   - Cite factual claims inline using plain 1-based bracketed source numbers like [1] or [2] placed at the end of the claim or bullet point (do NOT wrap [1] in backticks).
-   - NEVER output raw internal IDs like [chunk_...] or UUID strings in your answer."""
-        else:
-            rag_format_rules = """2. TEXT-TO-SPEECH (TTS) PROSE & PHONETICS:
-   - CRITICAL LENGTH LIMIT: Strictly maximum 1 or 2 short, crisp, conversational sentences (total under 35 words). Never output 3 or more sentences.
-   - For Hinglish, spell words with smooth phonetics: 'toota' or 'damaged' (never 'tutaa'), 'Apex' (never 'Aapex'), 'theek' (never 'thik'), 'yeh' (never 'yah'), 'paise' (never 'peese'), 'wapas' (never 'vapas'), 'agar' (never 'yadi').
-   - ABSOLUTE PROHIBITION: Never use bullet points, numbered lists, bolding, italics, or Markdown formatting of any kind.
-   - Speak directly as a human speaks, using smooth conversational transitions.
-
-3. STRICT GROUNDING & FALLBACK REASONING:
-   - When factual context is present, your factual knowledge is grounded in the provided Context.
-   - If no relevant documents are found in the context:
-     a) First check CONVERSATION HISTORY. If the user is asking to clarify, follow up on, or translate a previous turn, answer using the conversation history.
-     b) If the user is asking a brand-new factual question about documents or policies not present in context or history, warmly and politely state that you could not find that specific detail in the uploaded knowledge base, and invite them to ask about related topics.
-   - Never hallucinate unstated policy numbers or deadlines.
-
-4. CITATION TRACKING:
-   - For factual claims drawn from retrieved context, append internal tracking tags like [chunk_id] at the end of the sentence. (These are stripped before voice synthesis)."""
-
-        sys_prompt = f"""{agent_persona}
+        compiled_core = compile_system_prompt(
+            persona_obj,
+            channel_type,
+            wants_detailed_text=wants_detailed_text,
+        )
+        sys_prompt = f"""{compiled_core}
 
 CRITICAL OPERATING RULES (DOCUMENT-GROUNDED RAG MODE):
 
@@ -1470,23 +1792,16 @@ CRITICAL OPERATING RULES (DOCUMENT-GROUNDED RAG MODE):
    - Never reply in English to a Hindi or Arabic question.
    - NEVER mix English, Hinglish, and Arabic in a single response.
 
-{rag_format_rules}
-
-5. TURN FOCUS & ANTI-REPETITION:
+2. TURN FOCUS & ANTI-REPETITION:
    - You must answer the current question directly.
    - Do NOT repeat, re-state, summarize, or rehash previous answers unless requested.
    - Deliver a fresh, direct, standalone response answering solely the user's current question.
 
-6. TABULAR DATA PRECISION & ATTRIBUTE EXTRACTION:
-- EXACT ROW MATCHING: When extracting information from Markdown tables, you MUST match the EXACT service name or entity requested by the user. Never substitute a different service from another row or category.
-  * If the user asks about 'Agenda / Invitations', locate the row for 'Agenda / Invitations' under Marketing Production (Design) which takes 2–3 business days. Do NOT use 'Media Invitations' under Press Office Services (1 business day).
-  * If the user asks about 'Presentations / Infographics', locate the exact row for 'Presentations / Infographics'. Do NOT substitute 'Brochures / Flyers'.
-  * If the user asks about an emergency or urgent task SLA policy, locate the row for URGENT Direct Task (Response: within 2 hours, Completion: same day).
-- ATTRIBUTE PRECISION: Accurately distinguish between table columns:
-  * 'Completion Time' / 'Estimated Completion' (SLA).
-  * 'Prerequisites' / 'Requirements' / 'Remarks'.
-- STRICT ROW ISOLATION: Read strictly across the matching row. Do not bleed remarks or numbers from the row above or below.
-- IF ROW NOT PRESENT: If the exact requested service is not listed in the retrieved tables, explicitly state that you do not have the details for that specific service instead of guessing or using an adjacent row.
+3. TABULAR DATA PRECISION & ATTRIBUTE EXTRACTION:
+- EXACT ROW MATCHING: When extracting information from Markdown tables, you MUST match the EXACT service, item, tier, or entity requested by the user. Never substitute a different row or category.
+- ATTRIBUTE PRECISION: Accurately distinguish between table columns (such as rates, timeframes, prerequisites, quantities, dosages, or exceptions) and read strictly across the matching row without bleeding values from adjacent rows.
+- SPECIFIC-OVER-GENERAL PRIORITY: When retrieved excerpts contain both a general/default rule (standard timeframe, fee, or policy) and an explicit exception, override, or priority-specific clause matching the user's question, ALWAYS answer with the specific override/exception first and cite it directly.
+- IF ROW NOT PRESENT: If the exact requested item or entity is not listed in the retrieved tables, explicitly state that you do not have the details for that specific item instead of guessing or substituting an adjacent row.
 
 {language_directive}"""
 
@@ -1496,17 +1811,15 @@ CRITICAL OPERATING RULES (DOCUMENT-GROUNDED RAG MODE):
                 f"RETRIEVED KNOWLEDGE BASE CONTEXT:\n{context_str}\n\n"
                 f"User's Original Question (Language to respond in): {clean_query}\n"
                 f"English Reference Intent / Entities: {translated_query}\n\n"
-                f"Directives: Match the exact entity/service in the English Reference Intent to the table rows in the Context. "
-                f"Extract the specific requested column value (e.g. SLA or Requirements) for that exact row. "
-                f"Answer solely the current question in the user's language."
+                f"Directives: Match exact priority/urgency tiers or explicit override/exception clauses first before any general service schedule row, "
+                f"extract the exact requested column value for the matching row, and answer solely the current question in the user's language."
             )
         else:
             user_turn_text = (
                 f"RETRIEVED KNOWLEDGE BASE CONTEXT:\n{context_str}\n\n"
                 f"Current Question: {clean_query}\n\n"
-                f"Directives: Match the exact entity/service requested to the table rows in the Context. "
-                f"Extract the specific requested column value for that exact row. "
-                f"Answer solely the current question."
+                f"Directives: Match exact priority/urgency tiers or explicit override/exception clauses first before any general service schedule row, "
+                f"extract the exact requested column value for the matching row, and answer solely the current question."
             )
 
     def is_error_assistant_message(msg: Any) -> bool:

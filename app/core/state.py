@@ -8,6 +8,8 @@ class AgenticVoiceState(TypedDict, total=False):
     question: str
     translated_query: str
     rewritten_query: str
+    search_queries: List[str]
+    query_decomposed: bool
     route: str  # "rag" | "social" | "out_of_scope"
     needs_retrieval: bool
     router_reasoning: Optional[str]

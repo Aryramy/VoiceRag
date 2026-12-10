@@ -1,6 +1,7 @@
 """Invitation creation, SHA-256 verification, revocation, and atomic single-use redemption."""
 
 import hashlib
+import json
 import secrets
 import sqlite3
 import uuid
@@ -61,6 +62,7 @@ def create_invitation(
     assigned_role: str,
     invited_by_user: AuthenticatedUser,
     request_id: Optional[str] = None,
+    initial_quota: Optional[dict] = None,
 ) -> Tuple[UserInvitation, str, str]:
     """Create a single-use invitation storing only the SHA-256 token hash."""
     norm_email = normalize_email(email)
@@ -109,9 +111,27 @@ def create_invitation(
     hours = INVITE_EXPIRY_HOURS[assigned_role]
     expires_at = now + timedelta(hours=hours)
 
+    # Snapshot initial_quota: explicit payload applies to any role; otherwise snapshot
+    # global DEFAULT_QUOTA_* only for non-admin ('user') invites when defaults specify limits.
+    eff_quota_payload: Optional[dict] = None
+    if initial_quota is not None:
+        eff_quota_payload = dict(initial_quota)
+    elif assigned_role == "user":
+        from app.core.quotas import get_default_quota_config_from_settings
+        default_cfg = get_default_quota_config_from_settings()
+        if (
+            default_cfg.get("max_spend_usd") is not None
+            or default_cfg.get("max_tokens") is not None
+            or default_cfg.get("is_paused")
+        ):
+            eff_quota_payload = default_cfg
+
+    initial_quota_json = json.dumps(eff_quota_payload) if eff_quota_payload is not None else None
+
     invitation = UserInvitation(
         email=norm_email,
         assigned_role=assigned_role,
+        initial_quota_json=initial_quota_json,
         token_hash=token_hash,
         invited_by=invited_by_user.id,
         expires_at=expires_at,
@@ -277,7 +297,7 @@ def accept_invitation_transactional(
             cur.execute("BEGIN IMMEDIATE")
             cur.execute(
                 """
-                SELECT id, email, assigned_role, expires_at, used_at, revoked_at
+                SELECT id, email, assigned_role, initial_quota_json, expires_at, used_at, revoked_at
                 FROM user_invitations
                 WHERE token_hash = ?
                 """,
@@ -288,7 +308,7 @@ def accept_invitation_transactional(
                 raw_conn.rollback()
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid invitation token.")
 
-            inv_id, inv_email, assigned_role, expires_raw, used_at, revoked_at = row
+            inv_id, inv_email, assigned_role, initial_quota_json, expires_raw, used_at, revoked_at = row
             now = datetime.now(timezone.utc)
 
             if revoked_at is not None:
@@ -332,6 +352,51 @@ def accept_invitation_transactional(
                 """,
                 (user_id, norm_email, clean_name, pw_hash, assigned_role, now_iso, now_iso),
             )
+
+            if initial_quota_json:
+                try:
+                    q_cfg = json.loads(initial_quota_json)
+                except Exception:
+                    q_cfg = None
+                if isinstance(q_cfg, dict):
+                    q_mode = str(q_cfg.get("quota_mode") or "monthly").strip().lower()
+                    if q_mode not in ("daily", "weekly", "monthly", "lifetime"):
+                        q_mode = "monthly"
+                    q_enf = str(q_cfg.get("enforcement_mode") or "hard_block").strip().lower()
+                    if q_enf not in ("hard_block", "soft_warn"):
+                        q_enf = "hard_block"
+                    try:
+                        q_warn = max(1, min(99, int(q_cfg.get("warning_threshold_pct") or 80)))
+                    except (TypeError, ValueError):
+                        q_warn = 80
+                    raw_usd = q_cfg.get("max_spend_usd")
+                    q_usd = float(raw_usd) if raw_usd is not None else None
+                    raw_tok = q_cfg.get("max_tokens")
+                    q_tok = int(raw_tok) if raw_tok is not None else None
+                    q_local = 1 if bool(q_cfg.get("count_local_tokens", False)) else 0
+                    q_paused = 1 if bool(q_cfg.get("is_paused", False)) else 0
+                    cur.execute(
+                        """
+                        INSERT INTO user_quotas (
+                            user_id, quota_mode, max_spend_usd, max_tokens,
+                            bonus_spend_usd, bonus_tokens, bonus_period_key,
+                            enforcement_mode, warning_threshold_pct, count_local_tokens,
+                            period_reset_at, is_paused, updated_by_user_id, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 0.0, 0, NULL, ?, ?, ?, NULL, ?, NULL, ?, ?)
+                        """,
+                        (
+                            user_id,
+                            q_mode,
+                            q_usd,
+                            q_tok,
+                            q_enf,
+                            q_warn,
+                            q_local,
+                            q_paused,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
 
             access_jwt, jti, session_expires = create_access_token(
                 user_id=user_id,

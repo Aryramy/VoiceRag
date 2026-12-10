@@ -50,3 +50,15 @@ def test_livekit_rpc_handler_definitions():
         assert json.loads(res2)["mode"] == "voice_activity"
 
     asyncio.run(run_rpc_simulation())
+
+
+def test_livekit_worker_entrypoint_registered():
+    """Ensure @server.rtc_session() registers entrypoint(ctx) rather than helper functions."""
+    import inspect
+    from app.worker.livekit_worker import _check_worker_quota, entrypoint, server
+
+    registered_fn = getattr(server, "_entrypoint_fnc", None)
+    assert registered_fn is entrypoint
+    assert registered_fn is not _check_worker_quota
+    sig = inspect.signature(registered_fn)
+    assert list(sig.parameters.keys()) == ["ctx"]

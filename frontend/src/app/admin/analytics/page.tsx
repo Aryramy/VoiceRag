@@ -57,6 +57,18 @@ interface OperationMetric {
   cost_usd: number;
 }
 
+interface UserQuotaBrief {
+  has_quota_row: boolean;
+  quota_mode: string;
+  used_spend_usd: number;
+  effective_max_spend_usd: number | null;
+  spend_pct: number | null;
+  used_tokens: number;
+  effective_max_tokens: number | null;
+  tokens_pct: number | null;
+  status: string;
+}
+
 interface UserSpendMetric {
   user_id: string;
   user_email: string;
@@ -64,6 +76,7 @@ interface UserSpendMetric {
   request_count: number;
   total_tokens: number;
   cost_usd: number;
+  quota?: UserQuotaBrief | null;
 }
 
 interface DailyMetric {
@@ -204,7 +217,7 @@ function pricingLabel(status: string): string {
 const LEDGER_PAGE_SIZE = 25;
 
 export default function AdminAnalyticsPage() {
-  const [range, setRange] = useState<string>("30d");
+  const [range, setRange] = useState<string>("today");
   const [capability, setCapability] = useState<string>("all");
   const [channel, setChannel] = useState<string>("all");
   const [userId, setUserId] = useState<string>("all");
@@ -327,9 +340,9 @@ export default function AdminAnalyticsPage() {
               value={range}
               onChange={(val) => handleFilterChange(setRange, val)}
               options={[
-                { value: "24h", label: "24h" },
-                { value: "7d", label: "7d" },
-                { value: "30d", label: "30d" },
+                { value: "today", label: "Today" },
+                { value: "7d", label: "7D" },
+                { value: "30d", label: "30D" },
                 { value: "all", label: "All Time" },
               ]}
             />
@@ -365,7 +378,7 @@ export default function AdminAnalyticsPage() {
             >
               <option value="all">All Capabilities</option>
               <option value="llm">LLM (Text / Chat / Routing)</option>
-              <option value="live_model">Gemini Live (Bidi Audio)</option>
+              <option value="live_model">Live Voice (Realtime Audio)</option>
               <option value="stt">STT (Speech-to-Text)</option>
               <option value="tts">TTS (Text-to-Speech)</option>
               <option value="embedding">Embeddings</option>
@@ -384,7 +397,7 @@ export default function AdminAnalyticsPage() {
             >
               <option value="all">All Channels</option>
               <option value="text">Text Chat RAG</option>
-              <option value="voice_live">Voice Call (Gemini Live)</option>
+              <option value="voice_live">Voice Call (Live Realtime)</option>
               <option value="voice_modular">Voice Call (Modular STT/LLM/TTS)</option>
               <option value="ingestion">KB Ingestion &amp; Reindex</option>
               <option value="system">System / Voice Previews</option>
@@ -455,7 +468,7 @@ export default function AdminAnalyticsPage() {
           icon={<Cpu className="w-4 h-4 text-accent" />}
         />
         <MetricCard
-          title="Gemini Live Cost"
+          title="Live Voice Cost"
           value={`$${fmtUsd(ov?.live_model_cost_usd)}`}
           subtext={`${fmtInt(ov?.total_audio_input_tokens)} audio-in / ${fmtInt(ov?.total_audio_output_tokens)} audio-out tok`}
           icon={<Radio className="w-4 h-4 text-accent" />}
@@ -614,36 +627,68 @@ export default function AdminAnalyticsPage() {
                 <tr>
                   <th className="py-2 px-3">User</th>
                   <th className="py-2 px-3">Calls</th>
-                  <th className="py-2 px-3">Total Tokens</th>
+                  <th className="py-2 px-3">Quota Usage</th>
+                  <th className="py-2 px-3">Status</th>
                   <th className="py-2 px-3 text-right">Spend</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {!ov?.user_breakdown || ov.user_breakdown.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="py-6 text-center text-content-muted">
+                    <td colSpan={5} className="py-6 text-center text-content-muted">
                       No user attribution recorded yet.
                     </td>
                   </tr>
                 ) : (
-                  ov.user_breakdown.map((u, idx) => (
-                    <tr
-                      key={idx}
-                      onClick={() => handleFilterChange(setUserId, u.user_id)}
-                      className="hover:bg-surface-hover/50 transition-colors cursor-pointer"
-                      title="Click to filter by this user"
-                    >
-                      <td className="py-2 px-3">
-                        <div className="font-medium text-content-primary">{u.user_name}</div>
-                        <div className="text-[11px] text-content-muted font-mono">{u.user_email}</div>
-                      </td>
-                      <td className="py-2 px-3 font-mono">{fmtInt(u.request_count)}</td>
-                      <td className="py-2 px-3 font-mono">{fmtInt(u.total_tokens)}</td>
-                      <td className="py-2 px-3 font-mono font-medium text-right">
-                        ${fmtUsd(u.cost_usd)}
-                      </td>
-                    </tr>
-                  ))
+                  ov.user_breakdown.map((u, idx) => {
+                    const q = u.quota;
+                    const qBadge =
+                      !q || q.status === "unlimited"
+                        ? "bg-surface-subtle text-content-muted border-border"
+                        : q.status === "blocked" || q.status === "paused"
+                        ? "bg-danger/10 text-danger-content border-danger/30"
+                        : q.status === "warning" || q.status === "exceeded_soft"
+                        ? "bg-warning/10 text-warning border-warning/30"
+                        : "bg-success/10 text-success border-success/30";
+                    return (
+                      <tr
+                        key={idx}
+                        onClick={() => handleFilterChange(setUserId, u.user_id)}
+                        className="hover:bg-surface-hover/50 transition-colors cursor-pointer"
+                        title="Click to filter by this user"
+                      >
+                        <td className="py-2 px-3">
+                          <div className="font-medium text-content-primary">{u.user_name}</div>
+                          <div className="text-[11px] text-content-muted font-mono">{u.user_email}</div>
+                        </td>
+                        <td className="py-2 px-3 font-mono">{fmtInt(u.request_count)}</td>
+                        <td className="py-2 px-3 text-[11px] font-mono">
+                          {q && q.has_quota_row ? (
+                            <div className="space-y-0.5">
+                              <div className="text-content-secondary">
+                                <span className="uppercase text-[10px] mr-1">{q.quota_mode === "lifetime" ? "credits" : q.quota_mode}</span>
+                                {q.effective_max_spend_usd != null
+                                  ? `$${q.used_spend_usd.toFixed(2)} / $${q.effective_max_spend_usd.toFixed(2)}`
+                                  : q.effective_max_tokens != null
+                                  ? `${fmtInt(q.used_tokens)} / ${fmtInt(q.effective_max_tokens)} tok`
+                                  : "Unlimited"}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-content-muted">Unlimited</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3">
+                          <span className={`inline-flex px-1.5 py-0.5 rounded border text-[10px] font-mono uppercase ${qBadge}`}>
+                            {q?.status ? q.status.replace("_", " ") : "system"}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 font-mono font-medium text-right">
+                          ${fmtUsd(u.cost_usd)}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

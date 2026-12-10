@@ -1,8 +1,15 @@
 {
-  "version": 1796395648154,
-  "timestamp": 1796395648.154109,
+  "version": 1796889200417,
+  "timestamp": 1796889200.417301,
   "updated_keys": [
-    "GEMINI_API_KEY"
+    "LLM_PROVIDER",
+    "GEMINI_CHAT_MODEL",
+    "GEMINI_FAST_MODEL",
+    "VOICE_ENGINE_MODE",
+    "VOICE_MODE",
+    "GEMINI_LIVE_ENABLED",
+    "LLM_CHAT_MODEL",
+    "FAST_LLM_MODEL"
   ],
   "providers": {
     "stt": "gemini",

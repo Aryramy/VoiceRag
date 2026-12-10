@@ -8,12 +8,12 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from dotenv import dotenv_values
 from app.auth.dependencies import AuthenticatedUser, require_admin
-from app.config import settings
+from app.config import settings, resolve_env_file_path, resolve_config_version_path
 
 logger = logging.getLogger("api_settings")
 router = APIRouter(prefix="/api/settings", tags=["Settings"], dependencies=[Depends(require_admin)])
 
-ENV_FILE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env"))
+ENV_FILE_PATH = resolve_env_file_path()
 _ENV_WRITE_LOCK = threading.Lock()
 
 FORBIDDEN_SETTINGS_KEYS = {
@@ -39,6 +39,7 @@ SECRET_KEYS = {
     "LIVEKIT_API_SECRET",
     "LIVEKIT_API_KEY",
     "LOCAL_LLM_API_KEY",
+    "QDRANT_API_KEY",
     "api_key"
 }
 
@@ -73,12 +74,24 @@ CATEGORIES = {
         "title": "Google Gemini Multimodal Live API",
         "description": "Real-time bidirectional WebSocket audio streaming and live reasoning engine",
         "keys": [
+            "VOICE_ENGINE_MODE",
             "VOICE_MODE",
             "GEMINI_LIVE_MODEL",
             "GEMINI_LIVE_VOICE",
             "GEMINI_LIVE_THINKING_LEVEL",
             "GEMINI_LIVE_SYSTEM_INSTRUCTION",
             "GEMINI_LIVE_ENABLED"
+        ]
+    },
+    "openai_realtime": {
+        "title": "OpenAI Realtime Live API",
+        "description": "Provider-independent OpenAI Realtime WebSocket voice engine",
+        "keys": [
+            "OPENAI_REALTIME_MODEL",
+            "OPENAI_REALTIME_VOICE",
+            "OPENAI_REALTIME_VAD_MODE",
+            "OPENAI_REALTIME_VAD_EAGERNESS",
+            "OPENAI_REALTIME_BASE_URL"
         ]
     },
     "openrouter": {
@@ -157,9 +170,11 @@ CATEGORIES = {
             "AGENT_NAME",
             "AGENT_DESCRIPTION",
             "SPEAKING_STYLE",
+            "CUSTOM_SPEAKING_STYLE_DESC",
             "AGENT_BEHAVIOR_INSTRUCTIONS",
             "AGENT_GREETING",
-            "CUSTOM_SYSTEM_PROMPT"
+            "CUSTOM_SYSTEM_PROMPT",
+            "VOICE_DELIVERY_NOTES"
         ]
     },
     "qdrant_rag": {
@@ -195,6 +210,19 @@ CATEGORIES = {
             "OFFLINE_RERANK_MODEL",
             "OFFLINE_RERANK_THRESHOLD",
             "OFFLINE_QDRANT_PATH"
+        ]
+    },
+    "quotas": {
+        "title": "Default User Quotas",
+        "description": "Default spend & token limits applied to newly invited standard users",
+        "keys": [
+            "DEFAULT_QUOTA_MODE",
+            "DEFAULT_QUOTA_MAX_SPEND_USD",
+            "DEFAULT_QUOTA_MAX_TOKENS",
+            "DEFAULT_QUOTA_ENFORCEMENT",
+            "DEFAULT_QUOTA_WARNING_PCT",
+            "DEFAULT_QUOTA_COUNT_LOCAL_TOKENS",
+            "VOICE_QUOTA_MIN_BUFFER_USD"
         ]
     }
 }
@@ -297,6 +325,7 @@ def write_env_safely(updates: Dict[str, str]) -> None:
                 new_lines.append(f"{k}={_sanitize_env_value(updates[k])}\n")
 
         # Atomic write via temp file
+        os.makedirs(os.path.dirname(ENV_FILE_PATH) or ".", exist_ok=True)
         temp_path = f"{ENV_FILE_PATH}.tmp"
         backup_path = f"{ENV_FILE_PATH}.bak"
         try:
@@ -319,11 +348,11 @@ def write_env_safely(updates: Dict[str, str]) -> None:
             )
 
 
-CONFIG_VERSION_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".config_version.json"))
+CONFIG_VERSION_FILE = resolve_config_version_path()
 
 
 def write_config_version_atomic(updated_keys: List[str]) -> None:
-    """Writes an atomic timestamp/version payload to .config_version.json in the project root."""
+    """Writes an atomic timestamp/version payload to .config_version.json."""
     import json
     import time
     version = int(time.time() * 1000)
@@ -347,6 +376,7 @@ def write_config_version_atomic(updated_keys: List[str]) -> None:
     }
     tmp_path = f"{CONFIG_VERSION_FILE}.tmp"
     try:
+        os.makedirs(os.path.dirname(CONFIG_VERSION_FILE) or ".", exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         os.replace(tmp_path, CONFIG_VERSION_FILE)
@@ -463,21 +493,208 @@ async def get_settings():
         "agent_name": getattr(settings, "AGENT_NAME", "VoiceRag Assistant"),
         "agent_description": getattr(settings, "AGENT_DESCRIPTION", ""),
         "speaking_style": getattr(settings, "SPEAKING_STYLE", "professional"),
+        "custom_speaking_style_desc": getattr(settings, "CUSTOM_SPEAKING_STYLE_DESC", ""),
         "agent_behavior_instructions": getattr(settings, "AGENT_BEHAVIOR_INSTRUCTIONS", ""),
         "agent_greeting": getattr(settings, "AGENT_GREETING", "Hello! How can I help you today?"),
         "custom_system_prompt": getattr(settings, "CUSTOM_SYSTEM_PROMPT", ""),
+        "voice_delivery_notes": settings.effective_voice_delivery_notes,
+        "voice_engine_mode": settings.effective_voice_engine_mode,
         "voice_mode": getattr(settings, "VOICE_MODE", "standard"),
         "gemini_live_model": getattr(settings, "GEMINI_LIVE_MODEL", "gemini-3.8-live"),
         "gemini_live_voice": getattr(settings, "GEMINI_LIVE_VOICE", "Charon"),
         "gemini_live_thinking_level": getattr(settings, "GEMINI_LIVE_THINKING_LEVEL", "LOW"),
         "gemini_live_system_instruction": getattr(settings, "GEMINI_LIVE_SYSTEM_INSTRUCTION", ""),
-        "gemini_live_enabled": getattr(settings, "VOICE_MODE", "standard").lower() == "gemini_live" or getattr(settings, "GEMINI_LIVE_ENABLED", False) is True,
+        "gemini_live_enabled": settings.effective_voice_engine_mode == "gemini_live",
+        "openai_realtime_model": getattr(settings, "OPENAI_REALTIME_MODEL", "gpt-realtime-2.1-mini"),
+        "openai_realtime_voice": getattr(settings, "OPENAI_REALTIME_VOICE", "marin"),
+        "openai_realtime_vad_mode": getattr(settings, "OPENAI_REALTIME_VAD_MODE", "semantic_vad"),
+        "openai_realtime_vad_eagerness": getattr(settings, "OPENAI_REALTIME_VAD_EAGERNESS", "auto"),
+        "openai_realtime_base_url": getattr(settings, "OPENAI_REALTIME_BASE_URL", ""),
+        "gemini_key_configured": bool(get_current_setting("GEMINI_API_KEY", env_dict).strip()),
+        "openai_key_configured": bool(get_current_setting("OPENAI_API_KEY", env_dict).strip()),
+        "default_quota_mode": getattr(settings, "DEFAULT_QUOTA_MODE", "monthly"),
+        "default_quota_max_spend_usd": getattr(settings, "DEFAULT_QUOTA_MAX_SPEND_USD", ""),
+        "default_quota_max_tokens": getattr(settings, "DEFAULT_QUOTA_MAX_TOKENS", ""),
+        "default_quota_enforcement": getattr(settings, "DEFAULT_QUOTA_ENFORCEMENT", "hard_block"),
+        "default_quota_warning_pct": getattr(settings, "DEFAULT_QUOTA_WARNING_PCT", 80),
+        "default_quota_count_local_tokens": getattr(settings, "DEFAULT_QUOTA_COUNT_LOCAL_TOKENS", False),
+        "voice_quota_min_buffer_usd": getattr(settings, "VOICE_QUOTA_MIN_BUFFER_USD", 0.02),
     }
 
     return SettingsResponse(
         categories=result_categories,
         effective=effective_dict
     )
+
+
+def normalize_and_validate_settings_updates(
+    updates: Dict[str, str],
+    env_dict: Dict[str, str],
+) -> Dict[str, str]:
+    """Normalize canonical <-> legacy voice/persona keys and validate Vault prerequisites.
+
+    - Prevents deleted VOICE_DELIVERY_NOTES from resurrecting via GEMINI_LIVE_SYSTEM_INSTRUCTION.
+    - Maps VOICE_ENGINE_MODE <-> VOICE_MODE & GEMINI_LIVE_ENABLED bidirectionally.
+    - Validates resulting voice_engine_mode against resulting Vault keys (400 if missing/cleared).
+    - Validates OpenAI Realtime model/voice/VAD options.
+    """
+    from app.voice import (
+        OPENAI_REALTIME_EAGERNESS_LEVELS,
+        OPENAI_REALTIME_MODELS,
+        OPENAI_REALTIME_VAD_MODES,
+        OPENAI_REALTIME_VOICES,
+        validate_voice_engine_requirements,
+    )
+
+    normalized = dict(updates)
+
+    # 1. Sync VOICE_DELIVERY_NOTES <-> GEMINI_LIVE_SYSTEM_INSTRUCTION so clearing persists
+    if "VOICE_DELIVERY_NOTES" in normalized:
+        normalized["GEMINI_LIVE_SYSTEM_INSTRUCTION"] = normalized["VOICE_DELIVERY_NOTES"]
+    elif "GEMINI_LIVE_SYSTEM_INSTRUCTION" in normalized:
+        normalized["VOICE_DELIVERY_NOTES"] = normalized["GEMINI_LIVE_SYSTEM_INSTRUCTION"]
+
+    # 2. Validate OpenAI Realtime options when explicitly supplied
+    if "OPENAI_REALTIME_MODEL" in normalized and normalized["OPENAI_REALTIME_MODEL"]:
+        if normalized["OPENAI_REALTIME_MODEL"] not in OPENAI_REALTIME_MODELS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported OPENAI_REALTIME_MODEL '{normalized['OPENAI_REALTIME_MODEL']}'. Allowed: {', '.join(OPENAI_REALTIME_MODELS)}.",
+            )
+    if "OPENAI_REALTIME_VOICE" in normalized and normalized["OPENAI_REALTIME_VOICE"]:
+        v_low = normalized["OPENAI_REALTIME_VOICE"].lower()
+        if v_low not in OPENAI_REALTIME_VOICES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported OPENAI_REALTIME_VOICE '{normalized['OPENAI_REALTIME_VOICE']}'. Allowed: {', '.join(OPENAI_REALTIME_VOICES)}.",
+            )
+        normalized["OPENAI_REALTIME_VOICE"] = v_low
+    if "OPENAI_REALTIME_VAD_MODE" in normalized and normalized["OPENAI_REALTIME_VAD_MODE"]:
+        vad_low = normalized["OPENAI_REALTIME_VAD_MODE"].lower()
+        if vad_low not in OPENAI_REALTIME_VAD_MODES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported OPENAI_REALTIME_VAD_MODE '{normalized['OPENAI_REALTIME_VAD_MODE']}'. Allowed: {', '.join(OPENAI_REALTIME_VAD_MODES)}.",
+            )
+        normalized["OPENAI_REALTIME_VAD_MODE"] = vad_low
+    if "OPENAI_REALTIME_VAD_EAGERNESS" in normalized and normalized["OPENAI_REALTIME_VAD_EAGERNESS"]:
+        eag_low = normalized["OPENAI_REALTIME_VAD_EAGERNESS"].lower()
+        if eag_low not in OPENAI_REALTIME_EAGERNESS_LEVELS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported OPENAI_REALTIME_VAD_EAGERNESS '{normalized['OPENAI_REALTIME_VAD_EAGERNESS']}'. Allowed: {', '.join(OPENAI_REALTIME_EAGERNESS_LEVELS)}.",
+            )
+        normalized["OPENAI_REALTIME_VAD_EAGERNESS"] = eag_low
+
+    # 3. Map VOICE_ENGINE_MODE <-> VOICE_MODE / GEMINI_LIVE_ENABLED
+    if "VOICE_ENGINE_MODE" in normalized:
+        mode = normalized["VOICE_ENGINE_MODE"].lower().strip()
+        if mode == "standard":
+            mode = "modular_tts"
+        normalized["VOICE_ENGINE_MODE"] = mode
+        normalized["VOICE_MODE"] = "gemini_live" if mode == "gemini_live" else "standard"
+        normalized["GEMINI_LIVE_ENABLED"] = "true" if mode == "gemini_live" else "false"
+    elif "VOICE_MODE" in normalized or "GEMINI_LIVE_ENABLED" in normalized:
+        raw_vm = (
+            normalized.get("VOICE_MODE")
+            if "VOICE_MODE" in normalized
+            else get_current_setting("VOICE_MODE", env_dict)
+        ).lower().strip()
+        raw_en = (
+            normalized.get("GEMINI_LIVE_ENABLED")
+            if "GEMINI_LIVE_ENABLED" in normalized
+            else get_current_setting("GEMINI_LIVE_ENABLED", env_dict)
+        ).lower().strip()
+        if raw_vm == "openai_realtime":
+            mapped_mode = "openai_realtime"
+        elif raw_vm == "gemini_live":
+            mapped_mode = "gemini_live"
+        elif "GEMINI_LIVE_ENABLED" in normalized:
+            mapped_mode = "gemini_live" if raw_en in ("true", "1", "yes", "on") else "modular_tts"
+        elif "VOICE_MODE" in normalized:
+            mapped_mode = "modular_tts"
+        elif raw_en in ("true", "1", "yes", "on"):
+            mapped_mode = "gemini_live"
+        else:
+            mapped_mode = "modular_tts"
+        normalized["VOICE_ENGINE_MODE"] = mapped_mode
+        if "VOICE_MODE" not in normalized:
+            normalized["VOICE_MODE"] = "gemini_live" if mapped_mode == "gemini_live" else "standard"
+        if "GEMINI_LIVE_ENABLED" not in normalized:
+            normalized["GEMINI_LIVE_ENABLED"] = "true" if mapped_mode == "gemini_live" else "false"
+
+    # 4. Validate resulting effective voice engine mode whenever engine or Vault keys change
+    guard_keys = {"VOICE_ENGINE_MODE", "VOICE_MODE", "GEMINI_LIVE_ENABLED", "GEMINI_API_KEY", "OPENAI_API_KEY"}
+    if any(k in normalized for k in guard_keys):
+        merged_vault = {
+            "GEMINI_API_KEY": get_current_setting("GEMINI_API_KEY", env_dict),
+            "OPENAI_API_KEY": get_current_setting("OPENAI_API_KEY", env_dict),
+        }
+        if "GEMINI_API_KEY" in normalized:
+            merged_vault["GEMINI_API_KEY"] = normalized["GEMINI_API_KEY"]
+        if "OPENAI_API_KEY" in normalized:
+            merged_vault["OPENAI_API_KEY"] = normalized["OPENAI_API_KEY"]
+
+        if "VOICE_ENGINE_MODE" in normalized:
+            resulting_mode = normalized["VOICE_ENGINE_MODE"]
+        else:
+            env_mode = (get_current_setting("VOICE_ENGINE_MODE", env_dict) or "").lower().strip()
+            if env_mode in ("modular_tts", "gemini_live", "openai_realtime"):
+                resulting_mode = env_mode
+            elif env_mode == "standard":
+                resulting_mode = "modular_tts"
+            else:
+                env_vm = (get_current_setting("VOICE_MODE", env_dict) or "").lower().strip()
+                env_en = (get_current_setting("GEMINI_LIVE_ENABLED", env_dict) or "").lower().strip()
+                if env_vm == "openai_realtime":
+                    resulting_mode = "openai_realtime"
+                elif env_vm == "gemini_live" or env_en in ("true", "1", "yes", "on"):
+                    resulting_mode = "gemini_live"
+                elif env_vm == "standard":
+                    resulting_mode = "modular_tts"
+                else:
+                    resulting_mode = settings.effective_voice_engine_mode
+        try:
+            validate_voice_engine_requirements(resulting_mode, merged_vault)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    if "DEFAULT_QUOTA_MODE" in normalized:
+        qm = normalized["DEFAULT_QUOTA_MODE"].lower().strip() or "monthly"
+        if qm not in ("daily", "weekly", "monthly", "lifetime"):
+            raise HTTPException(status_code=400, detail="DEFAULT_QUOTA_MODE must be daily, weekly, monthly, or lifetime.")
+        normalized["DEFAULT_QUOTA_MODE"] = qm
+    if "DEFAULT_QUOTA_ENFORCEMENT" in normalized:
+        qe = normalized["DEFAULT_QUOTA_ENFORCEMENT"].lower().strip() or "hard_block"
+        if qe not in ("hard_block", "soft_warn"):
+            raise HTTPException(status_code=400, detail="DEFAULT_QUOTA_ENFORCEMENT must be hard_block or soft_warn.")
+        normalized["DEFAULT_QUOTA_ENFORCEMENT"] = qe
+    if "DEFAULT_QUOTA_WARNING_PCT" in normalized:
+        try:
+            wp = int(normalized["DEFAULT_QUOTA_WARNING_PCT"] or 80)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="DEFAULT_QUOTA_WARNING_PCT must be an integer 1..99.") from exc
+        if not (1 <= wp <= 99):
+            raise HTTPException(status_code=400, detail="DEFAULT_QUOTA_WARNING_PCT must be between 1 and 99.")
+        normalized["DEFAULT_QUOTA_WARNING_PCT"] = str(wp)
+    if "DEFAULT_QUOTA_MAX_SPEND_USD" in normalized:
+        raw_usd = normalized["DEFAULT_QUOTA_MAX_SPEND_USD"].strip()
+        if raw_usd:
+            try:
+                if float(raw_usd) < 0:
+                    raise ValueError("negative")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="DEFAULT_QUOTA_MAX_SPEND_USD must be blank or >= 0.") from exc
+    if "DEFAULT_QUOTA_MAX_TOKENS" in normalized:
+        raw_tok = normalized["DEFAULT_QUOTA_MAX_TOKENS"].strip()
+        if raw_tok:
+            try:
+                if int(raw_tok) < 0:
+                    raise ValueError("negative")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="DEFAULT_QUOTA_MAX_TOKENS must be blank or >= 0 integer.") from exc
+
+    return normalized
 
 
 @router.post("", response_model=SettingsUpdateResponse)
@@ -554,7 +771,11 @@ async def update_settings(payload: SettingsUpdateRequest):
             continue
 
         to_update[key] = clean_val
-        # Also update in-memory os.environ so current process sees it immediately
+
+    to_update = normalize_and_validate_settings_updates(to_update, env_dict)
+
+    for key, clean_val in to_update.items():
+        # Update in-memory os.environ so current process sees it immediately
         os.environ[key] = clean_val
         if hasattr(settings, key):
             try:
@@ -602,9 +823,11 @@ class AgentSettingsPayload(BaseModel):
     agent_name: Optional[str] = "Apex"
     agent_description: Optional[str] = "an enterprise AI voice assistant"
     speaking_style: Optional[str] = "Friendly"
+    custom_speaking_style_desc: Optional[str] = ""
     agent_behavior_instructions: Optional[str] = ""
     agent_greeting: Optional[str] = "Hello! How can I help you today?"
     custom_system_prompt: Optional[str] = ""
+    voice_delivery_notes: Optional[str] = ""
 
 
 @router.get("/agent")
@@ -614,22 +837,28 @@ async def get_agent_settings():
         "agent_name": getattr(settings, "AGENT_NAME", "Apex"),
         "agent_description": getattr(settings, "AGENT_DESCRIPTION", "an enterprise AI voice assistant"),
         "speaking_style": getattr(settings, "SPEAKING_STYLE", "Friendly"),
+        "custom_speaking_style_desc": getattr(settings, "CUSTOM_SPEAKING_STYLE_DESC", ""),
         "agent_behavior_instructions": getattr(settings, "AGENT_BEHAVIOR_INSTRUCTIONS", ""),
         "agent_greeting": getattr(settings, "AGENT_GREETING", "Hello! How can I help you today?"),
         "custom_system_prompt": getattr(settings, "CUSTOM_SYSTEM_PROMPT", ""),
+        "voice_delivery_notes": settings.effective_voice_delivery_notes,
     }
 
 
 @router.post("/agent")
 async def update_agent_settings(payload: AgentSettingsPayload):
     """Updates agent identity, speaking style, behavior instructions, and custom prompt."""
+    delivery_notes = (payload.voice_delivery_notes or "").strip()
     updates = {
         "AGENT_NAME": (payload.agent_name or "Apex").strip(),
         "AGENT_DESCRIPTION": (payload.agent_description or "").strip(),
         "SPEAKING_STYLE": (payload.speaking_style or "Friendly").strip(),
+        "CUSTOM_SPEAKING_STYLE_DESC": (payload.custom_speaking_style_desc or "").strip(),
         "AGENT_BEHAVIOR_INSTRUCTIONS": (payload.agent_behavior_instructions or "").strip(),
         "AGENT_GREETING": (payload.agent_greeting or "Hello! How can I help you today?").strip(),
         "CUSTOM_SYSTEM_PROMPT": (payload.custom_system_prompt or "").strip(),
+        "VOICE_DELIVERY_NOTES": delivery_notes,
+        "GEMINI_LIVE_SYSTEM_INSTRUCTION": delivery_notes,
     }
     for k, v in updates.items():
         os.environ[k] = v
@@ -651,9 +880,12 @@ async def reset_agent_settings():
         "AGENT_NAME": "Apex",
         "AGENT_DESCRIPTION": "an enterprise AI voice assistant",
         "SPEAKING_STYLE": "Friendly",
+        "CUSTOM_SPEAKING_STYLE_DESC": "",
         "AGENT_BEHAVIOR_INSTRUCTIONS": "",
         "AGENT_GREETING": "Hello! How can I help you today?",
         "CUSTOM_SYSTEM_PROMPT": "",
+        "VOICE_DELIVERY_NOTES": "",
+        "GEMINI_LIVE_SYSTEM_INSTRUCTION": "",
     }
     for k, v in defaults.items():
         os.environ[k] = v

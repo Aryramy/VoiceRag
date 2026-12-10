@@ -4,12 +4,15 @@ import React, { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowRight, Eye, EyeOff, Lock, Mail, ShieldCheck } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
+import { useBranding } from "@/context/BrandingContext";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { sanitizeReturnUrl } from "@/lib/apiClient";
 
 function SignInForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { user, isLoading: authLoading, setAuthenticatedUser, refreshAuth } = useAuth();
+  const { branding } = useBranding();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -81,16 +84,32 @@ function SignInForm() {
   return (
     <div className="w-full max-w-md p-6 sm:p-8 rounded-2xl bg-surface border border-border shadow-modal space-y-6">
       <div className="text-center space-y-2">
-        <div className="w-12 h-12 rounded-xl bg-accent/10 border border-accent/20 flex items-center justify-center mx-auto text-accent">
-          <ShieldCheck className="w-6 h-6" />
+        <div className="flex items-center justify-center mx-auto">
+          {branding.logo_light_url || branding.logo_dark_url || branding.logo_mark_url ? (
+            <BrandLogo branding={branding} variant="auto" />
+          ) : (
+            <div className="w-12 h-12 rounded-xl bg-accent/10 border border-accent/20 flex items-center justify-center text-accent">
+              <ShieldCheck className="w-6 h-6" />
+            </div>
+          )}
         </div>
         <h1 className="font-serif text-2xl font-semibold text-content-primary tracking-tight">
-          Sign in to VoiceRag
+          Sign in to {branding.app_title}
         </h1>
         <p className="text-xs sm:text-sm text-content-muted">
-          Sign in with your organization credentials to access your knowledge workspace.
+          {branding.app_description ||
+            "Sign in with your organization credentials to access your knowledge workspace."}
         </p>
       </div>
+
+      {branding.login_notice && (
+        <div
+          data-testid="login-notice-banner"
+          className="p-3 rounded-lg bg-accent-subtle border border-accent/25 text-xs text-content-primary text-center"
+        >
+          {branding.login_notice}
+        </div>
+      )}
 
       {errorMsg && (
         <div
@@ -176,8 +195,33 @@ function SignInForm() {
         </button>
       </form>
 
-      <div className="text-center pt-3 border-t border-border text-[11px] text-content-muted">
-        Invitation-only access. Contact an administrator if you need an account invite.
+      <div className="text-center pt-3 border-t border-border text-[11px] text-content-muted space-y-1.5">
+        <div>Invitation-only access. Contact an administrator if you need an account invite.</div>
+        {(branding.support_email || branding.support_url || branding.privacy_url || branding.terms_url || branding.copyright_text) && (
+          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px]">
+            {branding.support_email && (
+              <a href={`mailto:${branding.support_email}`} className="text-accent hover:underline">
+                {branding.support_email}
+              </a>
+            )}
+            {branding.support_url && (
+              <a href={branding.support_url} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
+                Support
+              </a>
+            )}
+            {branding.privacy_url && (
+              <a href={branding.privacy_url} target="_blank" rel="noopener noreferrer" className="hover:underline">
+                Privacy
+              </a>
+            )}
+            {branding.terms_url && (
+              <a href={branding.terms_url} target="_blank" rel="noopener noreferrer" className="hover:underline">
+                Terms
+              </a>
+            )}
+            {branding.copyright_text && <span>{branding.copyright_text}</span>}
+          </div>
+        )}
       </div>
     </div>
   );

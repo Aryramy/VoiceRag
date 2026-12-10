@@ -57,7 +57,9 @@ export function AgentVoiceBadge() {
     if (!prov) return "LiveKit";
     const p = prov.toLowerCase().replace(/[-_]/g, "");
     if (p === "gemini") return "Gemini";
+    if (p === "geminilive") return "Gemini Live";
     if (p === "openai") return "OpenAI";
+    if (p === "openairealtime") return "OpenAI Realtime";
     if (p === "openrouter") return "OpenRouter";
     if (p === "cheaperinference") return "CheaperInference";
     return prov.charAt(0).toUpperCase() + prov.slice(1);

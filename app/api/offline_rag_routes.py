@@ -8,6 +8,13 @@ from pydantic import BaseModel, Field
 from app.auth.dependencies import AuthenticatedUser, get_current_user, require_admin
 
 from app.config import settings
+from app.core.database import reset_telemetry_context, set_telemetry_context
+from app.core.quotas import (
+    acquire_text_stream_slot,
+    enforce_user_quota,
+    evaluate_user_quota,
+    release_text_stream_slot,
+)
 from app.services.local_llm_service import resolve_local_api_key
 from app.services.offline_rag_pipeline import (
     OfflineRAGConfig,
@@ -44,30 +51,54 @@ class ChatRequest(BaseModel):
     num_ctx: int = Field(8192, description="Context window size in tokens")
 
 
-async def stream_rag_chat(cfg: OfflineRAGConfig, query: str, user_role: str = "user"):
+async def stream_rag_chat(
+    cfg: OfflineRAGConfig,
+    query: str,
+    user_role: str = "user",
+    *,
+    user_id: Optional[str] = None,
+    initial_quota: Optional[Dict[str, Any]] = None,
+    slot_acquired: bool = False,
+):
     """
     Streams Server-Sent Events (SSE) from OfflineRAGPipeline.stream_answer.
     Yields data: {"token": "..."}\n\n chunks, ending with data: [DONE]\n\n.
     """
+    tel_token = set_telemetry_context(user_id=user_id, channel="text")
     try:
-        pipeline = get_offline_rag_pipeline()
-    except RuntimeError as re:
-        logger.error(f"[OfflineRAGChat] Pipeline error: {re}")
-        err_payload = json.dumps({"error": "Offline RAG pipeline unavailable.", "token": ""})
-        yield f"data: {err_payload}\n\n"
-        yield f"data: [DONE]\n\n"
-        return
+        if initial_quota and initial_quota.get("status") in ("warning", "exceeded_soft"):
+            yield f"data: {json.dumps({'type': 'quota_status', 'quota': initial_quota})}\n\n"
 
-    try:
-        async for token in pipeline.stream_answer(cfg, query, user_role=user_role):
-            payload = json.dumps({"token": token, "text": token})
-            yield f"data: {payload}\n\n"
-        yield f"data: [DONE]\n\n"
-    except Exception as e:
-        logger.error(f"[OfflineRAGChat] Exception during stream generation: {e}", exc_info=True)
-        err_payload = json.dumps({"error": str(e), "token": ""})
-        yield f"data: {err_payload}\n\n"
-        yield f"data: [DONE]\n\n"
+        try:
+            pipeline = get_offline_rag_pipeline()
+        except RuntimeError as re:
+            logger.error(f"[OfflineRAGChat] Pipeline error: {re}")
+            err_payload = json.dumps({"error": "Offline RAG pipeline unavailable.", "token": ""})
+            yield f"data: {err_payload}\n\n"
+            yield f"data: [DONE]\n\n"
+            return
+
+        try:
+            async for token in pipeline.stream_answer(cfg, query, user_role=user_role):
+                payload = json.dumps({"token": token, "text": token})
+                yield f"data: {payload}\n\n"
+            if user_id:
+                try:
+                    post_quota = await evaluate_user_quota(user_id, fresh=True)
+                    if post_quota.get("status") in ("warning", "exceeded_soft", "blocked", "paused"):
+                        yield f"data: {json.dumps({'type': 'quota_status', 'quota': post_quota})}\n\n"
+                except Exception:
+                    pass
+            yield f"data: [DONE]\n\n"
+        except Exception as e:
+            logger.error(f"[OfflineRAGChat] Exception during stream generation: {e}", exc_info=True)
+            err_payload = json.dumps({"error": str(e), "token": ""})
+            yield f"data: {err_payload}\n\n"
+            yield f"data: [DONE]\n\n"
+    finally:
+        reset_telemetry_context(tel_token)
+        if user_id:
+            await release_text_stream_slot(user_id, slot_acquired)
 
 
 @router.post("/ingest", dependencies=[Depends(require_admin)])
@@ -118,6 +149,8 @@ async def chat_offline(req: ChatRequest, current_user: AuthenticatedUser = Depen
     """
     Executes grounded local RAG retrieval and streams the answer over SSE.
     """
+    quota_eval = await enforce_user_quota(current_user.id, channel="text", target_email=current_user.email)
+    slot_acquired = await acquire_text_stream_slot(current_user.id, quota_eval)
     is_admin = current_user.role == "admin"
     cfg = OfflineRAGConfig(
         chat_runtime=req.chat_runtime if is_admin else getattr(settings, "LOCAL_CHAT_RUNTIME", "ollama"),
@@ -136,7 +169,14 @@ async def chat_offline(req: ChatRequest, current_user: AuthenticatedUser = Depen
     )
 
     return StreamingResponse(
-        stream_rag_chat(cfg, req.query, user_role=current_user.role),
+        stream_rag_chat(
+            cfg,
+            req.query,
+            user_role=current_user.role,
+            user_id=current_user.id,
+            initial_quota=quota_eval,
+            slot_acquired=slot_acquired,
+        ),
         media_type="text/event-stream"
     )
 

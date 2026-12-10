@@ -4,6 +4,7 @@ Provides zero-downtime Blue-Green collection migration and re-indexing
 from data/knowledge_base/ into dimension-versioned Qdrant collections.
 """
 
+import json
 import os
 import time
 import logging
@@ -11,7 +12,8 @@ from typing import Dict, List, Optional, Any
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from app.auth.dependencies import AuthenticatedUser, require_admin
 from pydantic import BaseModel, Field
-import pymupdf4llm
+from app.core.document_parser import SUPPORTED_EXTENSIONS, chunk_parsed_segments, parse_document
+from app.core.delta_sync import build_compact_toc, compute_chunk_hashes, resolve_stored_file_path
 from qdrant_client.models import (
     VectorParams,
     SparseVectorParams,
@@ -41,7 +43,7 @@ from app.core.qdrant_client import (
     embed_texts_for_provider,
     COLLECTION_NAME,
 )
-from app.api.upload import UPLOAD_DIR, chunk_text
+from app.api.upload import UPLOAD_DIR
 from app.api.settings import write_env_safely
 
 logger = logging.getLogger("api_rag")
@@ -119,58 +121,80 @@ async def execute_blue_green_reindex(
             vectors_config={"dense": VectorParams(size=target_dim, distance=Distance.COSINE)},
             sparse_vectors_config={"sparse": SparseVectorParams()},
         )
-        try:
-            await qc.create_payload_index(versioned_collection, "source_file", field_schema="keyword")
-            await qc.create_payload_index(versioned_collection, "source", field_schema="keyword")
-            await qc.create_payload_index(versioned_collection, "visibility", field_schema="keyword")
-            await qc.create_payload_index(versioned_collection, "is_approved", field_schema="bool")
-        except Exception:
-            pass
+        for idx_f, idx_s in (
+            ("source_file", "keyword"),
+            ("source", "keyword"),
+            ("visibility", "keyword"),
+            ("is_approved", "bool"),
+            ("doc_family_id", "keyword"),
+            ("is_active", "bool"),
+            ("strict_local_only", "bool"),
+            ("doc_version", "integer"),
+        ):
+            try:
+                await qc.create_payload_index(versioned_collection, idx_f, field_schema=idx_s)
+            except Exception:
+                pass
 
-        # 2. Collect existing files in UPLOAD_DIR
-        valid_extensions = (".pdf", ".txt", ".md")
-        all_files = [
-            f for f in os.listdir(UPLOAD_DIR)
-            if os.path.isfile(os.path.join(UPLOAD_DIR, f)) and any(f.lower().endswith(ext) for ext in valid_extensions)
-        ]
-        _REINDEX_STATE["total_files"] = len(all_files)
+        # 2. Collect active documents (+ any legacy flat files in UPLOAD_DIR)
+        active_docs = await list_documents(approved_only=False)
+        work_items: List[Dict[str, Any]] = []
+        seen_names = set()
+        for doc in active_docs:
+            fname = doc.get("filename")
+            fpath = resolve_stored_file_path(UPLOAD_DIR, doc.get("stored_path"), fname or "")
+            if not fpath or not fname:
+                continue
+            seen_names.add(fname)
+            work_items.append({"filename": fname, "file_path": fpath, "doc": doc})
 
+        for f in os.listdir(UPLOAD_DIR):
+            fpath = os.path.join(UPLOAD_DIR, f)
+            if (
+                os.path.isfile(fpath)
+                and any(f.lower().endswith(ext) for ext in SUPPORTED_EXTENSIONS)
+                and f not in seen_names
+            ):
+                work_items.append({"filename": f, "file_path": fpath, "doc": await get_document(f)})
+
+        _REINDEX_STATE["total_files"] = len(work_items)
         sparse_embedder = get_sparse_embeddings()
         total_indexed_chunks = 0
 
-        # 3. Re-chunk and re-embed all files while preserving authoritative approval & visibility
-        for idx, filename in enumerate(all_files):
-            file_path = os.path.join(UPLOAD_DIR, filename)
+        # 3. Re-parse and re-embed all files preserving doc_family_id, doc_version, visibility, strict_local_only
+        for idx, item in enumerate(work_items):
+            filename = item["filename"]
+            file_path = item["file_path"]
+            existing_doc = item["doc"]
             try:
-                existing_doc = await get_document(filename)
                 doc_approved = bool(int(existing_doc.get("is_approved", 1))) if existing_doc else True
                 doc_visibility = (
                     existing_doc.get("visibility")
                     if existing_doc and existing_doc.get("visibility") in ("public", "admin_only", "quarantined")
                     else "quarantined"
                 )
+                doc_strict = bool(int(existing_doc.get("strict_local_only", 0) or 0)) if existing_doc else False
+                if doc_strict and target_prov != "local":
+                    logger.warning(f"[Blue-Green] Skipping strict_local_only doc '{filename}' on cloud embedding target '{target_prov}'.")
+                    continue
 
-                raw_text = ""
-                if filename.lower().endswith(".pdf"):
-                    raw_text = pymupdf4llm.to_markdown(file_path)
-                else:
-                    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                        raw_text = f.read()
+                fam_id = (existing_doc or {}).get("doc_family_id")
+                doc_ver = int((existing_doc or {}).get("doc_version") or 1)
+                disp_name = (existing_doc or {}).get("display_name") or filename
+                eff_date = (existing_doc or {}).get("effective_date") or str((existing_doc or {}).get("uploaded_at") or "")[:10]
 
-                chunks = chunk_text(raw_text) if raw_text.strip() else []
-                if chunks:
-                    # Dense vectors for target model
-                    dense_vectors = await embed_texts_for_provider(chunks, target_prov, target_model)
-                    
-                    # Sparse BM25 vectors
-                    sparse_generator = sparse_embedder.embed(chunks)
-                    sparse_vectors = list(sparse_generator)
+                parsed = await parse_document(file_path, filename=filename, strict_local_only=doc_strict, user_id=user_id)
+                chunks_dicts = chunk_parsed_segments(parsed.segments, display_name=disp_name) if parsed.segments else []
+                if chunks_dicts:
+                    hashes = compute_chunk_hashes(chunks_dicts)
+                    chunk_texts = [c["text"] for c in chunks_dicts]
+                    dense_vectors = await embed_texts_for_provider(chunk_texts, target_prov, target_model)
+                    sparse_vectors = list(sparse_embedder.embed(chunk_texts))
 
+                    import uuid
                     points = []
-                    for c_idx in range(len(chunks)):
-                        pid = f"{filename}_{c_idx}_{version_stamp}"
-                        # Deterministic UUID or string id
-                        import uuid
+                    for c_idx, (c, chash) in enumerate(zip(chunks_dicts, hashes)):
+                        pid = f"{fam_id or filename}_v{doc_ver}_{c_idx}_{version_stamp}"
                         point_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, pid))
                         points.append(
                             PointStruct(
@@ -183,13 +207,24 @@ async def execute_blue_green_reindex(
                                     ),
                                 },
                                 payload={
+                                    "doc_family_id": fam_id,
+                                    "doc_version": doc_ver,
+                                    "display_name": disp_name,
                                     "source_file": filename,
                                     "source": filename,
+                                    "source_locator": c["source_locator"],
+                                    "section_path": c["section_path"],
+                                    "page_number": c.get("page_number"),
+                                    "content_type": c.get("content_type", "prose"),
                                     "chunk_index": c_idx,
-                                    "page_content": chunks[c_idx],
-                                    "text": chunks[c_idx],
+                                    "chunk_hash": chash,
+                                    "effective_date": eff_date,
+                                    "page_content": c["text"],
+                                    "text": c["text"],
                                     "is_approved": doc_approved,
                                     "visibility": doc_visibility,
+                                    "strict_local_only": doc_strict,
+                                    "is_active": True,
                                 },
                             )
                         )
@@ -202,6 +237,8 @@ async def execute_blue_green_reindex(
                         status="indexed",
                         is_approved=1 if doc_approved else 0,
                         visibility=doc_visibility,
+                        doc_family_id=fam_id,
+                        toc_json=json.dumps(build_compact_toc(chunks_dicts), ensure_ascii=False),
                     )
                     logger.info(f"[Blue-Green] Indexed {len(points)} chunks for {filename} in {versioned_collection}")
 
@@ -210,7 +247,7 @@ async def execute_blue_green_reindex(
 
             _REINDEX_STATE["processed_files"] = idx + 1
             _REINDEX_STATE["total_chunks"] = total_indexed_chunks
-            _REINDEX_STATE["progress"] = round((idx + 1) / max(1, len(all_files)), 2)
+            _REINDEX_STATE["progress"] = round((idx + 1) / max(1, len(work_items)), 2)
 
         # 4. Atomic alias swap to versioned collection
         logger.info(f"[Blue-Green] Performing atomic swap for alias '{COLLECTION_NAME}' -> '{versioned_collection}'")

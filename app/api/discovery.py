@@ -691,7 +691,8 @@ async def test_provider_connection(
     env_dict = load_env_raw()
     api_key = _get_api_key_for_provider(prov.id, env_dict, override_key=payload.api_key)
     base_url = _get_base_url_for_provider(prov.id, env_dict, override_url=payload.base_url)
-    model = payload.model or ((prov.specs[cap_enum].default_model if cap_enum and cap_enum in prov.specs else "") if not is_live_cap else "gemini-3.8-live")
+    default_live_model = "gpt-realtime-2.1-mini" if prov.id == "openai" else "gemini-3.8-live"
+    model = payload.model or ((prov.specs[cap_enum].default_model if cap_enum and cap_enum in prov.specs else "") if not is_live_cap else default_live_model)
 
     if prov.requires_key and not api_key:
         return ConnectionTestResponse(
@@ -1016,6 +1017,15 @@ async def test_provider_connection(
             )
 
         # 3. OpenAI, OpenRouter, CheaperInference
+        if prov.id == "openai" and is_live_cap:
+            return await test_openai_realtime_stream(
+                api_key=api_key,
+                base_url=base_url or getattr(settings, "OPENAI_REALTIME_BASE_URL", "") or settings.OPENAI_BASE_URL,
+                model=model,
+                voice_id=payload.voice_id,
+                acting_user_id=acting_user_id,
+            )
+
         async with httpx.AsyncClient(timeout=8.0) as client:
             headers = {"Authorization": f"Bearer {api_key}"}
             if prov.id == "openrouter":
@@ -1213,4 +1223,162 @@ async def test_provider_connection(
             success=False,
             latency_ms=latency_ms,
             message=f"Connection test failed: {str(e)}"
+        )
+
+
+async def test_openai_realtime_stream(
+    *,
+    api_key: str,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    voice_id: Optional[str] = None,
+    acting_user_id: Optional[str] = None,
+) -> ConnectionTestResponse:
+    """Tests OpenAI Realtime GA WebSocket handshake + short audio synthesis."""
+    import asyncio
+    import json
+    import aiohttp
+    from livekit.agents.llm._realtime.openai import process_base_url
+    from app.voice.openai_realtime import OPENAI_REALTIME_MODELS, OPENAI_REALTIME_VOICES
+
+    t0 = time.perf_counter()
+    rt_model = (model or getattr(settings, "OPENAI_REALTIME_MODEL", None) or "gpt-realtime-2.1-mini").strip()
+    if rt_model not in OPENAI_REALTIME_MODELS:
+        rt_model = "gpt-realtime-2.1-mini"
+    raw_voice = (voice_id or getattr(settings, "OPENAI_REALTIME_VOICE", None) or "marin").strip().lower()
+    rt_voice = raw_voice if raw_voice in OPENAI_REALTIME_VOICES else "marin"
+
+    eff_base = (base_url or getattr(settings, "OPENAI_REALTIME_BASE_URL", None) or settings.OPENAI_BASE_URL or "https://api.openai.com/v1").strip()
+    ws_url = process_base_url(eff_base, rt_model)
+    test_phrase = f"Hello! This is {rt_voice} testing OpenAI Realtime."
+
+    pcm_chunks: List[bytes] = []
+    usage_obj: Dict[str, Any] = {}
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=20.0)
+        async with aiohttp.ClientSession(timeout=timeout) as http_sess:
+            async with http_sess.ws_connect(ws_url, headers=headers) as ws:
+                await ws.send_json(
+                    {
+                        "type": "session.update",
+                        "session": {
+                            "type": "realtime",
+                            "model": rt_model,
+                            "output_modalities": ["audio"],
+                            "audio": {
+                                "output": {
+                                    "format": {"type": "audio/pcm", "rate": 24000},
+                                    "voice": rt_voice,
+                                }
+                            },
+                        },
+                    }
+                )
+                await ws.send_json(
+                    {
+                        "type": "response.create",
+                        "response": {
+                            "output_modalities": ["audio"],
+                            "instructions": f"Say exactly: {test_phrase}",
+                        },
+                    }
+                )
+                while True:
+                    msg = await asyncio.wait_for(ws.receive(), timeout=15.0)
+                    if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        continue
+                    ev = json.loads(msg.data)
+                    ev_type = ev.get("type", "")
+                    if ev_type in ("response.output_audio.delta", "response.audio.delta"):
+                        delta_b64 = ev.get("delta")
+                        if delta_b64:
+                            pcm_chunks.append(base64.b64decode(delta_b64))
+                    elif ev_type == "error":
+                        err = ev.get("error") or {}
+                        err_msg = err.get("message") if isinstance(err, dict) else str(err)
+                        return ConnectionTestResponse(
+                            success=False,
+                            latency_ms=int((time.perf_counter() - t0) * 1000),
+                            message=f"OpenAI Realtime error: {err_msg or 'Unknown error'}",
+                        )
+                    elif ev_type == "response.done":
+                        resp = ev.get("response") or {}
+                        if resp.get("status") == "failed":
+                            err_det = ((resp.get("status_details") or {}).get("error") or {}).get("message")
+                            return ConnectionTestResponse(
+                                success=False,
+                                latency_ms=int((time.perf_counter() - t0) * 1000),
+                                message=f"OpenAI Realtime response failed: {err_det or 'unknown'}",
+                            )
+                        usage_obj = resp.get("usage") or {}
+                        break
+
+        all_pcm = b"".join(pcm_chunks)
+        audio_preview_url = (
+            f"data:audio/wav;base64,{base64.b64encode(pcm_to_wav(all_pcm, sample_rate=24000)).decode('ascii')}"
+            if all_pcm
+            else None
+        )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        audio_secs = len(all_pcm) / (24000 * 2) if all_pcm else 0.0
+
+        in_det = usage_obj.get("input_token_details") or {}
+        out_det = usage_obj.get("output_token_details") or {}
+        cached_det = in_det.get("cached_tokens_details") or {}
+        raw_in = int(usage_obj.get("input_tokens") or 0)
+        raw_out = int(usage_obj.get("output_tokens") or 0)
+        audio_in = int(in_det.get("audio_tokens") or 0)
+        text_in = int(in_det.get("text_tokens") or max(0, raw_in - audio_in))
+        audio_out = int(out_det.get("audio_tokens") or 0)
+        text_out = int(out_det.get("text_tokens") or max(0, raw_out - audio_out))
+        cached_in = int(in_det.get("cached_tokens") or 0)
+        cached_text_in = int(cached_det.get("text_tokens") or 0) if cached_det else None
+        cached_audio_in = int(cached_det.get("audio_tokens") or 0) if cached_det else None
+        has_exact = bool(usage_obj)
+
+        record_usage_background(
+            request_id=str(uuid.uuid4()),
+            user_id=acting_user_id,
+            channel="system",
+            capability="live_model",
+            operation="voice_preview",
+            provider="openai",
+            model_id=rt_model,
+            input_tokens=text_in if has_exact else max(1, len(test_phrase) // 4),
+            output_tokens=text_out,
+            cached_tokens=cached_in,
+            cached_text_tokens=cached_text_in,
+            cached_audio_tokens=cached_audio_in,
+            audio_input_tokens=audio_in,
+            audio_output_tokens=audio_out if has_exact else int(round(audio_secs * 25)),
+            audio_duration_seconds=round(audio_secs, 3),
+            usage_source="provider_exact" if has_exact else "estimated_chars",
+            latency_ms=float(latency_ms),
+            status="success",
+            metadata_json=usage_obj,
+        )
+        return ConnectionTestResponse(
+            success=True,
+            latency_ms=latency_ms,
+            message=f"OpenAI Realtime WebSocket session active with voice '{rt_voice}' ({rt_model}).",
+            audio_preview=audio_preview_url,
+            capabilities_verified={
+                "provider": "openai",
+                "mode": "realtime_websocket",
+                "model": rt_model,
+                "voice_id": rt_voice,
+                "audio_preview": audio_preview_url,
+            },
+        )
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        logger.warning(f"OpenAI Realtime connection test failed: {exc}")
+        return ConnectionTestResponse(
+            success=False,
+            latency_ms=latency_ms,
+            message=f"OpenAI Realtime WebSocket test error: {exc}",
         )

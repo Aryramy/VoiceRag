@@ -23,6 +23,7 @@ from app.auth.schemas import (
     AuthMeResponse,
     InviteStatusResponse,
     LoginRequest,
+    UserQuotaEvaluationResponse,
 )
 from app.auth.sessions import (
     clear_auth_cookies,
@@ -32,6 +33,7 @@ from app.auth.sessions import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+quota_router = APIRouter(prefix="/api/quota", tags=["quotas"])
 
 # Dummy Argon2id hash used when email does not exist so timing matches valid-email checks
 _DUMMY_ARGON2ID_HASH = hash_password("Dummy!TimingProtection#2026")
@@ -202,3 +204,14 @@ def accept_invite(
             "capabilities": get_capabilities_for_role(user_dict["role"]),
         },
     }
+
+
+@quota_router.get("/me", response_model=UserQuotaEvaluationResponse)
+async def get_my_quota(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> UserQuotaEvaluationResponse:
+    """Return the signed-in user's own Spend & Token quota status (never blocked by quota limits)."""
+    from app.core.quotas import evaluate_user_quota
+
+    ev = await evaluate_user_quota(current_user.id, fresh=False)
+    return UserQuotaEvaluationResponse(**ev)

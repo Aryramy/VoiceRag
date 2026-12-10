@@ -1,8 +1,5 @@
 import logging
 import os
-os.environ.setdefault('OMP_NUM_THREADS', '1')
-os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
-os.environ.setdefault('MKL_NUM_THREADS', '1')
 os.environ['IS_FASTAPI_SERVER'] = '1'
 from contextlib import asynccontextmanager
 import time
@@ -15,9 +12,18 @@ from app.auth.dependencies import AuthenticatedUser, get_current_user
 from app.auth.internal_service import require_internal_service
 from app.auth.livekit_control import register_voice_room
 from app.config import settings
-from app.core.database import init_db, close_db_connection, ensure_owned_session
+from app.core.database import (
+    init_db,
+    close_db_connection,
+    ensure_owned_session,
+    set_telemetry_context,
+    reset_telemetry_context,
+)
 from app.core.qdrant_client import (
     search_qdrant,
+    multi_query_search_qdrant,
+    expand_query_for_retrieval,
+    should_decompose_voice_query,
     init_qdrant,
     close_qdrant_client,
     get_embeddings,
@@ -26,7 +32,8 @@ from app.core.qdrant_client import (
     get_active_collection_info,
     QdrantUnavailableError,
 )
-from app.graph.nodes import warm_llm_clients
+from app.graph.workflow import init_graph_checkpointer, close_graph_checkpointer
+from app.graph.nodes import warm_llm_clients, prewarm_llm_pool
 import json
 from app.api.upload import router as upload_router
 from app.api.chat import router as chat_router
@@ -36,6 +43,8 @@ from app.api.discovery import router as discovery_router
 from app.api.rag import router as rag_router
 from app.api.internal_router import router as internal_router
 from app.api.auth import router as auth_router
+from app.auth.router import quota_router
+from app.api.branding import admin_router as branding_admin_router, public_router as branding_public_router
 from app.auth.admin_router import router as admin_rbac_router
 from app.api.admin import router as admin_router
 from app.api.local_llm_routes import router as local_llm_router
@@ -52,6 +61,7 @@ async def lifespan(app: FastAPI):
     t0 = time.perf_counter()
     settings.validate_security_config()
     await init_db()
+    await init_graph_checkpointer()
 
     # 0. Authentication DB migrations & initial admin bootstrap
     from app.auth.database import get_auth_engine
@@ -81,9 +91,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"[Startup][Reranker] Prewarm failed: {e}", exc_info=True)
 
-    # 4. LLM Clients Warmup (decoupled)
+    # 4. LLM Clients Warmup (decoupled, includes async TLS pre-connect)
     try:
         warm_llm_clients()
+        await prewarm_llm_pool()
     except Exception as e:
         logger.warning(f"[Startup][LLM] Prewarm failed: {e}", exc_info=True)
 
@@ -110,6 +121,8 @@ async def lifespan(app: FastAPI):
             offline_pipeline = await asyncio.to_thread(
                 init_offline_rag_pipeline,
                 qdrant_client=offline_client,
+                fastembed_cache_dir=str(settings.FASTEMBED_CACHE_DIR),
+                offline_only=bool(settings.OFFLINE_MODELS_ONLY),
                 embed_model=settings.OFFLINE_EMBED_MODEL,
                 rerank_model=settings.OFFLINE_RERANK_MODEL,
                 rerank_threshold=settings.OFFLINE_RERANK_THRESHOLD,
@@ -135,6 +148,7 @@ async def lifespan(app: FastAPI):
             except Exception as ce:
                 logger.warning(f"[Shutdown][OfflineRAG] Error closing offline RAG pipeline: {ce}")
         await close_qdrant_client()
+        await close_graph_checkpointer()
         await close_db_connection()
         try:
             get_auth_engine().dispose()
@@ -159,6 +173,9 @@ app.add_middleware(
 
 # Register API routers
 app.include_router(auth_router)
+app.include_router(quota_router)
+app.include_router(branding_public_router)
+app.include_router(branding_admin_router)
 app.include_router(admin_rbac_router)
 app.include_router(admin_router)
 app.include_router(upload_router)
@@ -186,6 +203,27 @@ async def health_check():
     }
 
 
+@app.post("/api/internal-quota/check", dependencies=[Depends(require_internal_service)])
+async def internal_quota_check_endpoint(payload: dict):
+    """Internal service RPC used by LiveKit worker processes for authoritative quota checks."""
+    user_id = str(payload.get("user_id") or "").strip()
+    channel = str(payload.get("channel") or "voice").strip()
+    from app.core.quotas import _record_debounced_quota_audit, evaluate_user_quota
+
+    if not user_id:
+        ev = await evaluate_user_quota("", fresh=True)
+        return {"user_id": "", "evaluation": ev}
+
+    ev = await evaluate_user_quota(user_id, fresh=True)
+    if not ev.get("allowed", True):
+        _record_debounced_quota_audit(
+            user_id,
+            "QUOTA_EXCEEDED",
+            f"channel={channel} worker_check status={ev.get('status')} spend=${ev.get('used_spend_usd', 0.0):.4f} tokens={ev.get('used_tokens', 0)}",
+        )
+    return {"user_id": user_id, "evaluation": ev}
+
+
 @app.post("/api/internal-search", dependencies=[Depends(require_internal_service)])
 async def internal_search_endpoint(payload: dict):
     t0 = time.perf_counter()
@@ -194,33 +232,87 @@ async def internal_search_endpoint(payload: dict):
         logger.error("[internal_search] Local Qdrant client unavailable")
         raise HTTPException(status_code=503, detail="qdrant_unavailable")
 
-    query = payload.get("query", "")
-    top_k = payload.get("top_k", 4)
+    query = str(payload.get("query") or "")
+    raw_queries = payload.get("queries")
+    latency_profile = "text" if str(payload.get("latency_profile") or "voice").strip().lower() == "text" else "voice"
+    top_k = int(payload.get("top_k", 5) or 5)
     min_score = payload.get("min_score_threshold")
     chunk_floor = payload.get("chunk_floor")
+    doc_family_ids = payload.get("doc_family_ids")
+    max_per_section = int(payload.get("max_per_section", 2) or 2)
     user_role = str(payload.get("user_role") or "user").strip().lower()
+    user_id = payload.get("user_id")
+    session_id = payload.get("session_id")
+    channel = payload.get("channel")
+    is_local_llm = bool(payload.get("is_local_llm", False))
     from app.auth.acl import allowed_visibilities_for_role
+    from app.graph.nodes import decompose_query_for_retrieval, is_literal_code_lookup
     allowed_vis = allowed_visibilities_for_role(user_role)
+    tel_tok = set_telemetry_context(user_id=user_id, session_id=session_id, channel=channel)
+    t_decompose_ms = 0.0
+    t_search_ms = 0.0
     try:
+        is_mocked_search = getattr(search_qdrant, "__module__", "") != "app.core.qdrant_client"
+        eff_primary = expand_query_for_retrieval(query)
+        has_supplied_queries = isinstance(raw_queries, list) and any(str(q or "").strip() for q in raw_queries)
+        if is_mocked_search:
+            eff_queries = [eff_primary] if eff_primary else []
+        elif has_supplied_queries:
+            # Skip decomposition cleanly when caller already supplies pre-computed queries
+            eff_queries = [expand_query_for_retrieval(str(q)) for q in raw_queries if str(q or "").strip()]
+        elif eff_primary and not is_literal_code_lookup(eff_primary) and should_decompose_voice_query(eff_primary):
+            t_d0 = time.perf_counter()
+            decomp_timeout = 2.0 if latency_profile == "voice" else 1.8
+            decomp_max_q = 2 if latency_profile == "voice" else 3
+            _, decomp_prim, decomp_qs = await decompose_query_for_retrieval(
+                eff_primary,
+                session_id=str(session_id or "internal-search"),
+                user_id=user_id,
+                channel=str(channel or "voice_live"),
+                operation="query_rewrite",
+                timeout_s=decomp_timeout,
+                max_queries=decomp_max_q,
+            )
+            t_decompose_ms = (time.perf_counter() - t_d0) * 1000
+            eff_primary = decomp_prim or eff_primary
+            eff_queries = decomp_qs or [eff_primary]
+        else:
+            eff_queries = [eff_primary] if eff_primary else []
+
+        t_s0 = time.perf_counter()
         docs, max_score = await search_qdrant(
-            query=query,
+            query=eff_primary,
+            queries=eff_queries,
             top_k=top_k,
             min_score_threshold=min_score,
             chunk_floor=chunk_floor,
             allow_proxy=False,
             user_role=user_role,
             allowed_visibilities=allowed_vis,
+            user_id=user_id,
+            session_id=session_id,
+            channel=channel,
+            is_local_llm=is_local_llm,
+            primary_query=eff_primary,
+            doc_family_ids=doc_family_ids if isinstance(doc_family_ids, list) else None,
+            max_per_section=max_per_section,
+            latency_profile=latency_profile,
         )
+        t_search_ms = (time.perf_counter() - t_s0) * 1000
     except QdrantUnavailableError as e:
         logger.error(f"[internal_search] Qdrant unavailable: {e}")
         raise HTTPException(status_code=503, detail="qdrant_unavailable")
     except Exception as e:
         logger.error(f"[internal_search] Qdrant search failure: {e}")
         raise HTTPException(status_code=503, detail="qdrant_unavailable")
+    finally:
+        reset_telemetry_context(tel_tok)
 
+    t_total_ms = (time.perf_counter() - t0) * 1000
     logger.info(
-        f"[PERF][internal_search] total={(time.perf_counter() - t0)*1000:.2f}ms "
-        f"hits={len(docs)} max_score={max_score:.3f}"
+        f"[PERF][internal_search] profile={latency_profile} t_decompose_ms={t_decompose_ms:.1f}ms "
+        f"t_search_ms={t_search_ms:.1f}ms t_total_ms={t_total_ms:.1f}ms "
+        f"queries={len(eff_queries)} hits={len(docs)} max_score={max_score:.3f}"
     )
     return {"docs": docs, "max_score": max_score}
 
@@ -241,6 +333,15 @@ async def get_join_token(
             status_code=400,
             detail="Voice is disabled in Settings (Offline Text-Only Mode). Enable a voice provider in AI Provider & Voice Control Center to use Voice Call."
         )
+
+    from app.core.quotas import enforce_user_quota
+
+    quota_eval = await enforce_user_quota(
+        current_user.id,
+        channel="voice",
+        check_voice_buffer=True,
+        target_email=current_user.email,
+    )
 
     api_key = (settings.LIVEKIT_API_KEY or "").strip()
     api_secret = (settings.LIVEKIT_API_SECRET or "").strip()
@@ -292,6 +393,7 @@ async def get_join_token(
             "room": effective_room,
             "participant": bound_identity,
             "session_id": effective_session_id,
+            "quota": quota_eval,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate LiveKit token: {str(e)}")

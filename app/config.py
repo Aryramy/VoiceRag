@@ -1,9 +1,57 @@
 import os
 from pathlib import Path
 from typing import Optional, Tuple, List, Any, Dict
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def resolve_data_dir() -> Optional[Path]:
+    """Return resolved VOICERAG_DATA_DIR when running in separated/portable data mode, else None."""
+    raw = (os.environ.get("VOICERAG_DATA_DIR") or "").strip()
+    return Path(raw).resolve() if raw else None
+
+
+def resolve_env_file_path() -> str:
+    """Resolve the active .env file path (VOICERAG_ENV_FILE > VOICERAG_DATA_DIR/.env > PROJECT_ROOT/.env)."""
+    explicit = (os.environ.get("VOICERAG_ENV_FILE") or "").strip()
+    if explicit:
+        return str(Path(explicit).resolve())
+    data_dir = resolve_data_dir()
+    if data_dir is not None:
+        return str(data_dir / ".env")
+    return str(PROJECT_ROOT / ".env")
+
+
+def resolve_config_version_path() -> str:
+    """Resolve the active .config_version.json IPC marker path."""
+    data_dir = resolve_data_dir()
+    if data_dir is not None:
+        return str(data_dir / ".config_version.json")
+    return str(PROJECT_ROOT / ".config_version.json")
+
+
+def _data_dir_sqlite_url(filename: str, dev_default: str) -> str:
+    data_dir = resolve_data_dir()
+    if data_dir is None:
+        return dev_default
+    db_path = (data_dir / "data" / filename).resolve()
+    return f"sqlite:///{db_path.as_posix()}"
+
+
+def _data_dir_subpath(rel_parts: Tuple[str, ...], dev_default: str) -> str:
+    data_dir = resolve_data_dir()
+    if data_dir is None:
+        return dev_default
+    return str(data_dir.joinpath(*rel_parts).resolve())
+
+
+def _default_fastembed_cache_dir() -> Path:
+    explicit = (os.environ.get("FASTEMBED_CACHE_DIR") or "").strip()
+    if explicit:
+        return Path(explicit).resolve()
+    return PROJECT_ROOT / ".models_cache" / "fastembed"
 
 # Canonical certified voices per family
 GEMINI_VOICES: Dict[str, str] = {
@@ -231,7 +279,9 @@ class Settings(BaseSettings):
 
     # Production RBAC V3 Configuration
     APP_ENV: str = "development"
-    AUTH_DB_URL: str = "sqlite:///./data/voicerag_auth.db"
+    AUTH_DB_URL: str = Field(
+        default_factory=lambda: _data_dir_sqlite_url("voicerag_auth.db", "sqlite:///./data/voicerag_auth.db")
+    )
     JWT_SECRET: str = ""
     COOKIE_SECURE: bool = False
     APP_BASE_URL: str = "http://127.0.0.1:3000"
@@ -313,7 +363,9 @@ class Settings(BaseSettings):
     OFFLINE_RERANK_ENABLED: bool = True
     OFFLINE_RERANK_MODEL: str = "BAAI/bge-reranker-v2-m3"
     OFFLINE_RERANK_THRESHOLD: float = 0.35
-    OFFLINE_QDRANT_PATH: str = "./qdrant_local_db"
+    OFFLINE_QDRANT_PATH: str = Field(
+        default_factory=lambda: _data_dir_subpath(("qdrant_local_db",), "./qdrant_local_db")
+    )
 
     # Provider Selection: "gemini" | "openai" | "openrouter" | "cheaper_inference"
     STT_PROVIDER: str = "gemini"
@@ -330,13 +382,23 @@ class Settings(BaseSettings):
     GEMINI_TTS_VOICE_AR: str = "Leda"
     GEMINI_TTS_DEFAULT_VOICE: str = "Kore"
 
-    # Gemini Multimodal Live API (Bidirectional WebSocket Audio & Extended Reasoning)
+    # Canonical Voice Engine Architecture ("modular_tts" | "gemini_live" | "openai_realtime")
+    VOICE_ENGINE_MODE: str = ""
+
+    # Legacy Gemini Live flags (mapped automatically to VOICE_ENGINE_MODE when unset)
     VOICE_MODE: str = "standard"  # "standard" | "gemini_live"
     GEMINI_LIVE_MODEL: str = "gemini-3.8-live"
     GEMINI_LIVE_VOICE: str = "Charon"
     GEMINI_LIVE_THINKING_LEVEL: str = "LOW"
     GEMINI_LIVE_SYSTEM_INSTRUCTION: str = ""
     GEMINI_LIVE_ENABLED: bool = False
+
+    # OpenAI Realtime Live API Configuration (Provider-independent of LLM_PROVIDER)
+    OPENAI_REALTIME_MODEL: str = "gpt-realtime-2.1-mini"
+    OPENAI_REALTIME_VOICE: str = "marin"
+    OPENAI_REALTIME_VAD_MODE: str = "semantic_vad"
+    OPENAI_REALTIME_VAD_EAGERNESS: str = "auto"
+    OPENAI_REALTIME_BASE_URL: str = ""
 
     # LLM Provider selection: "gemini" | "openrouter" | "openai"
     LLM_PROVIDER: str = "gemini"
@@ -504,14 +566,33 @@ class Settings(BaseSettings):
         return self.TTS_BASE_URL or ""
 
     @property
-    def is_gemini_live_active(self) -> bool:
-        mode = getattr(self, "VOICE_MODE", "standard").lower().strip()
-        if mode == "gemini_live":
-            return bool(self.GEMINI_API_KEY)
-        if mode == "standard":
-            return False
+    def effective_voice_engine_mode(self) -> str:
+        explicit = (getattr(self, "VOICE_ENGINE_MODE", "") or "").lower().strip()
+        if explicit in ("modular_tts", "gemini_live", "openai_realtime"):
+            return explicit
+        if explicit == "standard":
+            return "modular_tts"
+        legacy_mode = (getattr(self, "VOICE_MODE", "standard") or "standard").lower().strip()
+        if legacy_mode == "openai_realtime":
+            return "openai_realtime"
+        if legacy_mode == "gemini_live":
+            return "gemini_live"
         enabled = getattr(self, "GEMINI_LIVE_ENABLED", False)
-        return (enabled is True or str(enabled).lower() == "true") and bool(self.GEMINI_API_KEY)
+        if enabled is True or str(enabled).lower().strip() in ("true", "1", "yes", "on"):
+            return "gemini_live"
+        return "modular_tts"
+
+    @property
+    def is_gemini_live_active(self) -> bool:
+        return self.effective_voice_engine_mode == "gemini_live" and bool(self.GEMINI_API_KEY)
+
+    @property
+    def is_openai_realtime_active(self) -> bool:
+        return self.effective_voice_engine_mode == "openai_realtime" and bool(self.OPENAI_API_KEY)
+
+    @property
+    def is_live_voice_active(self) -> bool:
+        return self.is_gemini_live_active or self.is_openai_realtime_active
 
     @property
     def is_openrouter_tts(self) -> bool:
@@ -666,8 +747,6 @@ class Settings(BaseSettings):
         if prov == "local":
             return self.LOCAL_LLM_MODEL or self.LLM_CHAT_MODEL or "qwen3.5:4b"
         if prov == "gemini":
-            if self.is_gemini_live_active:
-                return self.GEMINI_LIVE_MODEL or "gemini-3.8-live"
             for cand in (self.GEMINI_CHAT_MODEL, self.LLM_CHAT_MODEL):
                 if cand and ("gemini" in cand.lower() or "gemma" in cand.lower()):
                     return cand
@@ -752,8 +831,12 @@ class Settings(BaseSettings):
     LIVEKIT_API_KEY: str = "devkey"
     LIVEKIT_API_SECRET: str = "secret"
 
-    # Embedded Qdrant local storage configuration
-    QDRANT_STORAGE_PATH: str = "./qdrant_storage"
+    # Qdrant configuration: embedded local storage by default, or optional remote Qdrant server
+    QDRANT_URL: str = ""
+    QDRANT_API_KEY: str = ""
+    QDRANT_STORAGE_PATH: str = Field(
+        default_factory=lambda: _data_dir_subpath(("qdrant_storage",), "./qdrant_storage")
+    )
     QDRANT_COLLECTION_NAME: str = "enterprise_kb"
     FALLBACK_SCORE_THRESHOLD: float = 0.30
     RERANKER_GATE_THRESHOLD: float = 0.28
@@ -763,7 +846,7 @@ class Settings(BaseSettings):
     )
 
     # FastEmbed & Cross-Encoder cache configuration
-    FASTEMBED_CACHE_DIR: Path = PROJECT_ROOT / ".models_cache" / "fastembed"
+    FASTEMBED_CACHE_DIR: Path = Field(default_factory=_default_fastembed_cache_dir)
     OFFLINE_MODELS_ONLY: bool = False
     ENABLE_RERANKER: bool = False
 
@@ -777,35 +860,55 @@ class Settings(BaseSettings):
     AGENT_NAME: str = "VoiceRag Assistant"
     AGENT_DESCRIPTION: str = "Enterprise multilingual voice & RAG assistant"
     SPEAKING_STYLE: str = "friendly"  # friendly, professional, formal, casual, enthusiastic, custom
+    CUSTOM_SPEAKING_STYLE_DESC: str = ""
     AGENT_BEHAVIOR_INSTRUCTIONS: str = ""
     AGENT_GREETING: str = "Hello! How can I help you today?"
     CUSTOM_SYSTEM_PROMPT: str = ""
+    VOICE_DELIVERY_NOTES: str = ""
+
+    @property
+    def effective_voice_delivery_notes(self) -> str:
+        return (self.VOICE_DELIVERY_NOTES or self.GEMINI_LIVE_SYSTEM_INSTRUCTION or "").strip()
 
     def get_agent_persona_prompt(self) -> str:
-        name = (self.AGENT_NAME or "VoiceRag Assistant").strip()
-        desc = f" ({self.AGENT_DESCRIPTION.strip()})" if self.AGENT_DESCRIPTION and self.AGENT_DESCRIPTION.strip() else ""
-
-        style_map = {
-            "friendly": "friendly, warm, conversational, and approachable",
-            "professional": "professional, courteous, composed, and efficient",
-            "formal": "formal, respectful, precise, and articulate",
-            "casual": "casual, relaxed, easygoing, and relatable",
-            "enthusiastic": "enthusiastic, energetic, encouraging, and upbeat",
-        }
-        style_key = (self.SPEAKING_STYLE or "friendly").strip().lower()
-        style_desc = style_map.get(style_key, self.SPEAKING_STYLE or "friendly, warm, and helpful")
-
-        persona = f"You are {name}{desc}, an AI voice assistant. Your speaking style is {style_desc}. You speak naturally like a helpful colleague on a phone call."
-        if self.AGENT_BEHAVIOR_INSTRUCTIONS and self.AGENT_BEHAVIOR_INSTRUCTIONS.strip():
-            persona += f"\n\nSPECIAL BEHAVIOR INSTRUCTIONS:\n{self.AGENT_BEHAVIOR_INSTRUCTIONS.strip()}"
-        if self.CUSTOM_SYSTEM_PROMPT and self.CUSTOM_SYSTEM_PROMPT.strip():
-            persona += f"\n\nCUSTOM AGENT INSTRUCTIONS:\n{self.CUSTOM_SYSTEM_PROMPT.strip()}"
-        return persona
+        from app.core.persona_compiler import AgentPersona, compile_layer1_persona
+        return compile_layer1_persona(AgentPersona.from_settings(self))
 
     # Silero VAD Runtime Parameters (Requires Worker Restart)
     SILERO_VAD_MIN_SPEECH_DURATION: float = 0.12
     SILERO_VAD_ACTIVATION_THRESHOLD: float = 0.60
     SILERO_VAD_DEACTIVATION_THRESHOLD: float = 0.45
+
+    # Per-User Usage & Spend Quota Defaults (applied to new non-admin invites when omitted)
+    DEFAULT_QUOTA_MODE: str = "monthly"
+    DEFAULT_QUOTA_MAX_SPEND_USD: str = ""
+    DEFAULT_QUOTA_MAX_TOKENS: str = ""
+    DEFAULT_QUOTA_ENFORCEMENT: str = "hard_block"
+    DEFAULT_QUOTA_WARNING_PCT: int = 80
+    DEFAULT_QUOTA_COUNT_LOCAL_TOKENS: bool = False
+    VOICE_QUOTA_MIN_BUFFER_USD: float = 0.02
+    TEXT_QUOTA_MAX_CONCURRENT_STREAMS: int = 2
+
+    # Enterprise Branding & White-Labeling asset storage directory
+    VOICERAG_BRANDING_DIR: str = Field(
+        default_factory=lambda: _data_dir_subpath(("data", "branding"), "./data/branding")
+    )
+
+    # Multi-format Document Ingestion, OCR & Chunk-Hash Delta Sync
+    ENABLE_DOCUMENT_OCR: bool = True
+    DOCUMENT_OCR_MAX_PAGES: int = 25
+    DOC_ZIP_MAX_UNCOMPRESSED_MB: int = 200
+    CHUNK_EMBED_BATCH_SIZE: int = 48
+
+    @property
+    def is_local_text_runtime(self) -> bool:
+        return self.effective_llm_provider == "local"
+
+    @property
+    def is_local_voice_runtime(self) -> bool:
+        if self.is_live_voice_active:
+            return False
+        return self.effective_llm_provider == "local" and self.effective_tts_provider == "local"
 
     def resolve_tts_voice(
         self,
@@ -827,7 +930,7 @@ class Settings(BaseSettings):
         )
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=resolve_env_file_path(),
         env_file_encoding="utf-8",
         extra="ignore"
     )

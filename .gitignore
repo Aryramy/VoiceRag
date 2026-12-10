@@ -38,6 +38,8 @@ bin/
 models/
 .models_cache/
 .fastembed_cache/
+dist/
+.build_cache/
 *.exe
 *.zip
 *.tar.gz

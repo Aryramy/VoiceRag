@@ -28,6 +28,7 @@ from qdrant_client.models import (
     PayloadSchemaType,
 )
 from fastembed import SparseTextEmbedding
+from fastembed.rerank.cross_encoder import TextCrossEncoder
 
 logger = logging.getLogger("offline_rag_pipeline")
 
@@ -63,6 +64,11 @@ class RetrievedChunk:
     section_title: str
     text: str
     score: float
+    doc_version: int = 1
+    source_locator: str = ""
+    effective_date: str = ""
+    doc_family_id: str = ""
+    display_name: str = ""
 
 
 def chunk_with_parent_titles(
@@ -158,29 +164,43 @@ class OfflineRAGPipeline:
             return await res
         return res
 
-    def _get_reranker(self, model_name: str, offline_only: bool = False) -> Any:
+    def _get_reranker(self, model_name: str, offline_only: bool = False) -> TextCrossEncoder:
         """
-        Lazy-loads CrossEncoder from sentence_transformers with seq length capped at 1024.
+        Lazy-loads FastEmbed ONNX TextCrossEncoder, falling back gracefully to
+        BAAI/bge-reranker-base if the configured model is not supported by FastEmbed.
         """
-        cache_key = (model_name, offline_only)
+        fallback_model = "BAAI/bge-reranker-base"
+        supported_map = {
+            m["model"].lower(): m["model"]
+            for m in TextCrossEncoder.list_supported_models()
+            if m.get("model")
+        }
+        requested = (model_name or "").strip()
+        resolved_model = supported_map.get(requested.lower())
+        if not resolved_model:
+            logger.warning(
+                f"[OfflineRAG] Rerank model '{model_name}' is not supported by FastEmbed TextCrossEncoder; "
+                f"falling back to '{fallback_model}'."
+            )
+            resolved_model = supported_map.get(fallback_model.lower(), fallback_model)
+
+        cache_key = (resolved_model, offline_only)
         if cache_key in self._reranker_cache:
             return self._reranker_cache[cache_key]
 
-        from sentence_transformers import CrossEncoder
-
         try:
-            encoder = CrossEncoder(model_name, max_length=1024, local_files_only=offline_only)
+            encoder = TextCrossEncoder(
+                model_name=resolved_model,
+                cache_dir=self.fastembed_cache_dir,
+                local_files_only=offline_only,
+            )
         except TypeError:
-            try:
-                encoder = CrossEncoder(model_name, max_length=1024)
-            except TypeError:
-                encoder = CrossEncoder(model_name)
-
-        if hasattr(encoder, "max_length") and (encoder.max_length is None or encoder.max_length > 1024):
-            encoder.max_length = 1024
-        if hasattr(encoder, "tokenizer") and hasattr(encoder.tokenizer, "model_max_length"):
-            if encoder.tokenizer.model_max_length > 1024:
-                encoder.tokenizer.model_max_length = 1024
+            if offline_only:
+                raise
+            encoder = TextCrossEncoder(
+                model_name=resolved_model,
+                cache_dir=self.fastembed_cache_dir,
+            )
 
         self._reranker_cache[cache_key] = encoder
         return encoder
@@ -284,6 +304,10 @@ class OfflineRAGPipeline:
             ("visibility", PayloadSchemaType.KEYWORD),
             ("is_approved", PayloadSchemaType.BOOL),
             ("doc_title", PayloadSchemaType.KEYWORD),
+            ("doc_family_id", PayloadSchemaType.KEYWORD),
+            ("is_active", PayloadSchemaType.BOOL),
+            ("strict_local_only", PayloadSchemaType.BOOL),
+            ("doc_version", PayloadSchemaType.INTEGER),
         ):
             try:
                 await self._call_qdrant(
@@ -296,6 +320,215 @@ class OfflineRAGPipeline:
                 pass
         return collection_name
 
+    async def delete_document_family(
+        self,
+        cfg: OfflineRAGConfig,
+        *,
+        doc_family_id: Optional[str] = None,
+        doc_title: Optional[str] = None,
+    ) -> None:
+        slug = re.sub(r"[^a-z0-9]+", "_", cfg.embed_model.lower()).strip("_")
+        # Attempt cleanup across known cached collections matching embed model or existing collections
+        try:
+            collections_resp = await self._call_qdrant("get_collections")
+            coll_names = [c.name for c in getattr(collections_resp, "collections", []) if c.name.startswith("kb_offline_")]
+        except Exception:
+            coll_names = []
+        if cfg.embed_model in self._dim_cache:
+            target = f"kb_offline_{slug}_{self._dim_cache[cfg.embed_model]}d"
+            if target not in coll_names:
+                coll_names.append(target)
+
+        should = []
+        if doc_family_id:
+            should.append(FieldCondition(key="doc_family_id", match=MatchValue(value=str(doc_family_id))))
+        if doc_title:
+            should.append(FieldCondition(key="doc_title", match=MatchValue(value=str(doc_title))))
+        if not should or not coll_names:
+            return
+        flt = Filter(should=should)
+        for cname in coll_names:
+            try:
+                await self._call_qdrant("delete", collection_name=cname, points_selector=flt)
+            except Exception:
+                pass
+
+    async def sync_chunks_delta(
+        self,
+        cfg: OfflineRAGConfig,
+        *,
+        chunks: List[Dict[str, Any]],
+        doc_family_id: str,
+        doc_title: str,
+        display_name: Optional[str] = None,
+        doc_version: int = 1,
+        visibility: str = "admin_only",
+        is_approved: bool = True,
+        strict_local_only: bool = False,
+        effective_date: str = "",
+    ) -> Dict[str, Any]:
+        """Delta-sync pre-parsed chunks into kb_offline_* with zero-downtime staged cutover."""
+        if not chunks:
+            return {"success": True, "indexed_chunks": 0, "reused_chunks": 0, "embedded_chunks": 0, "deleted_chunks": 0, "collection": ""}
+
+        from app.core.delta_sync import compute_chunk_hashes
+        chunk_hashes = [c.get("chunk_hash") for c in chunks]
+        if any(not h for h in chunk_hashes):
+            chunk_hashes = compute_chunk_hashes(chunks)
+
+        coll_name = await self._ensure_collection(cfg)
+        vis_val = visibility if visibility in ("public", "admin_only") else "admin_only"
+        disp = display_name or doc_title
+
+        # Scroll existing active points for this family or legacy doc_title
+        should_flt = [FieldCondition(key="doc_family_id", match=MatchValue(value=doc_family_id))]
+        if doc_title:
+            should_flt.append(FieldCondition(key="doc_title", match=MatchValue(value=doc_title)))
+        existing_by_hash: Dict[str, List[Any]] = {}
+        all_existing_ids: List[Any] = []
+        offset = None
+        while True:
+            pts, next_offset = await self._call_qdrant(
+                "scroll",
+                collection_name=coll_name,
+                scroll_filter=Filter(should=should_flt),
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for pt in pts:
+                pl = pt.payload or {}
+                if pl.get("is_active") is False:
+                    continue
+                all_existing_ids.append(pt.id)
+                ch = pl.get("chunk_hash")
+                if ch:
+                    existing_by_hash.setdefault(str(ch), []).append(pt.id)
+            if next_offset is None:
+                break
+            offset = next_offset
+
+        reused_updates: List[Tuple[Any, Dict[str, Any]]] = []
+        to_embed: List[Tuple[int, Dict[str, Any], str]] = []
+        kept_ids: set = set()
+        for idx, (c, chash) in enumerate(zip(chunks, chunk_hashes)):
+            pool = existing_by_hash.get(chash)
+            loc = c.get("source_locator") or c.get("section_path") or c.get("section_title") or "General"
+            meta_payload = {
+                "doc_family_id": doc_family_id,
+                "doc_title": doc_title,
+                "display_name": disp,
+                "doc_version": int(doc_version),
+                "source_locator": loc,
+                "section_title": c.get("section_path") or c.get("section_title") or "General",
+                "chunk_index": int(c.get("chunk_index", idx)),
+                "chunk_hash": chash,
+                "is_approved": bool(is_approved),
+                "visibility": vis_val,
+                "strict_local_only": bool(strict_local_only),
+                "effective_date": effective_date,
+                "is_active": True,
+            }
+            if pool:
+                pid = pool.pop(0)
+                kept_ids.add(pid)
+                reused_updates.append((pid, meta_payload))
+            else:
+                to_embed.append((idx, c, chash))
+
+        obsolete_ids = [pid for pid in all_existing_ids if pid not in kept_ids]
+        staged_ids: List[Any] = []
+
+        try:
+            if to_embed:
+                batch_sz = 32
+                for start in range(0, len(to_embed), batch_sz):
+                    batch = to_embed[start : start + batch_sz]
+                    b_texts = [item[1]["text"] for item in batch]
+                    dense_vecs = await self._embed_dense(cfg, b_texts, is_query=False)
+                    sparse_embs = await asyncio.to_thread(lambda t=b_texts: list(self._bm25.embed(t)))
+                    points: List[PointStruct] = []
+                    for (idx, c, chash), d_vec, s_emb in zip(batch, dense_vecs, sparse_embs):
+                        pid = str(uuid.uuid4())
+                        staged_ids.append(pid)
+                        loc = c.get("source_locator") or c.get("section_path") or c.get("section_title") or "General"
+                        points.append(
+                            PointStruct(
+                                id=pid,
+                                vector={
+                                    "dense": [float(x) for x in d_vec],
+                                    "bm25": SparseVector(
+                                        indices=list(s_emb.indices),
+                                        values=[float(v) for v in s_emb.values],
+                                    ),
+                                },
+                                payload={
+                                    "chunk_id": c.get("chunk_id") or f"{doc_family_id}_v{doc_version}_c{idx}",
+                                    "doc_family_id": doc_family_id,
+                                    "doc_title": doc_title,
+                                    "display_name": disp,
+                                    "doc_version": int(doc_version),
+                                    "source_locator": loc,
+                                    "section_title": c.get("section_path") or c.get("section_title") or "General",
+                                    "text": c["text"],
+                                    "body": c.get("body", ""),
+                                    "chunk_index": int(c.get("chunk_index", idx)),
+                                    "chunk_hash": chash,
+                                    "is_approved": bool(is_approved),
+                                    "visibility": vis_val,
+                                    "strict_local_only": bool(strict_local_only),
+                                    "effective_date": effective_date,
+                                    "is_active": False,
+                                },
+                            )
+                        )
+                    await self._call_qdrant("upsert", collection_name=coll_name, points=points)
+
+            # Activate staged points & refresh reused payloads
+            if staged_ids:
+                await self._call_qdrant(
+                    "set_payload",
+                    collection_name=coll_name,
+                    payload={"is_active": True},
+                    points=staged_ids,
+                )
+            for pid, pl in reused_updates:
+                await self._call_qdrant(
+                    "set_payload",
+                    collection_name=coll_name,
+                    payload=pl,
+                    points=[pid],
+                )
+            if obsolete_ids:
+                await self._call_qdrant(
+                    "set_payload",
+                    collection_name=coll_name,
+                    payload={"is_active": False},
+                    points=obsolete_ids,
+                )
+                await self._call_qdrant(
+                    "delete",
+                    collection_name=coll_name,
+                    points_selector=obsolete_ids,
+                )
+        except Exception:
+            if staged_ids:
+                try:
+                    await self._call_qdrant("delete", collection_name=coll_name, points_selector=staged_ids)
+                except Exception:
+                    pass
+            raise
+
+        return {
+            "success": True,
+            "indexed_chunks": len(reused_updates) + len(staged_ids),
+            "reused_chunks": len(reused_updates),
+            "embedded_chunks": len(staged_ids),
+            "deleted_chunks": len(obsolete_ids),
+            "collection": coll_name,
+        }
+
     async def index_document(
         self,
         cfg: OfflineRAGConfig,
@@ -303,10 +536,13 @@ class OfflineRAGPipeline:
         doc_title: str,
         section_title: str = "General",
         visibility: str = "admin_only",
+        strict_local_only: bool = False,
+        doc_family_id: Optional[str] = None,
+        doc_version: int = 1,
     ) -> Dict[str, Any]:
         """
-        Chunks text, computes dense embeddings and BM25 sparse vectors, builds PointStructs,
-        and upserts points into Qdrant collection via asyncio.to_thread.
+        Chunks text, computes dense embeddings and BM25 sparse vectors with delta-sync cutover,
+        and upserts points into offline Qdrant collection via asyncio.to_thread.
         """
         chunks = chunk_with_parent_titles(
             text=text,
@@ -316,60 +552,42 @@ class OfflineRAGPipeline:
         if not chunks:
             return {"success": True, "indexed_chunks": 0, "collection": ""}
 
-        coll_name = await self._ensure_collection(cfg)
-        chunk_texts = [c["text"] for c in chunks]
-
-        # 1. Compute dense embeddings via Ollama /api/embed
-        dense_vectors = await self._embed_dense(cfg, chunk_texts, is_query=False)
-
-        # 2. Compute BM25 sparse vectors in background worker thread
-        def _compute_bm25_batch(texts: List[str]):
-            return list(self._bm25.embed(texts))
-
-        sparse_embeddings = await asyncio.to_thread(_compute_bm25_batch, chunk_texts)
-
         vis_val = visibility if visibility in ("public", "admin_only") else "admin_only"
-        # 3. Assemble PointStruct list
-        points: List[PointStruct] = []
-        for c, dense_vec, sparse_emb in zip(chunks, dense_vectors, sparse_embeddings):
-            point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, c["chunk_id"]))
-            sparse_vector = SparseVector(
-                indices=list(sparse_emb.indices),
-                values=[float(v) for v in sparse_emb.values],
-            )
-            pt = PointStruct(
-                id=point_id,
-                vector={
-                    "dense": [float(x) for x in dense_vec],
-                    "bm25": sparse_vector,
-                },
-                payload={
-                    "chunk_id": c["chunk_id"],
-                    "doc_title": c["doc_title"],
-                    "section_title": c["section_title"],
-                    "text": c["text"],
-                    "body": c.get("body", ""),
-                    "chunk_index": c.get("chunk_index", 0),
-                    "is_approved": True,
-                    "visibility": vis_val,
-                }
-            )
-            points.append(pt)
+        fam_id = doc_family_id or str(uuid.uuid5(uuid.NAMESPACE_URL, f"voicerag:offline:{doc_title}"))
+        for c in chunks:
+            c["section_path"] = c.get("section_title", section_title)
+            c["source_locator"] = c.get("section_title", section_title)
 
-        # 4. Upsert points into Qdrant
-        await self._call_qdrant("upsert", collection_name=coll_name, points=points)
+        res = await self.sync_chunks_delta(
+            cfg,
+            chunks=chunks,
+            doc_family_id=fam_id,
+            doc_title=doc_title,
+            display_name=doc_title,
+            doc_version=doc_version,
+            visibility=vis_val,
+            is_approved=True,
+            strict_local_only=strict_local_only,
+        )
         try:
             from app.core.database import record_document
-            await record_document(doc_title, len(points), status="indexed", is_approved=1, visibility=vis_val)
+            await record_document(
+                doc_title,
+                res.get("indexed_chunks", len(chunks)),
+                status="indexed",
+                is_approved=1,
+                visibility=vis_val,
+                doc_family_id=fam_id,
+                doc_version=doc_version,
+                strict_local_only=1 if strict_local_only else 0,
+            )
         except Exception:
             pass
-        logger.info(f"[OfflineRAG] Upserted {len(points)} chunks into '{coll_name}' for '{doc_title}' (visibility={vis_val})")
-
-        return {
-            "success": True,
-            "indexed_chunks": len(points),
-            "collection": coll_name,
-        }
+        logger.info(
+            f"[OfflineRAG] Delta-synced {res.get('indexed_chunks')} chunks into '{res.get('collection')}' "
+            f"for '{doc_title}' (reused={res.get('reused_chunks')}, embedded={res.get('embedded_chunks')}, deleted={res.get('deleted_chunks')})"
+        )
+        return res
 
     async def retrieve(
         self,
@@ -377,6 +595,7 @@ class OfflineRAGPipeline:
         query: str,
         user_role: str = "user",
         allowed_visibilities: Optional[Tuple[str, ...]] = None,
+        is_local_llm: bool = True,
     ) -> List[RetrievedChunk]:
         """
         Executes hybrid dense + BM25 search fused with RRF and pre-retrieval visibility filter,
@@ -413,12 +632,16 @@ class OfflineRAGPipeline:
             values=[float(v) for v in sparse_emb.values],
         )
 
-        # 3. Hybrid Qdrant search with RRF fusion and pre-retrieval authorization filter
+        # 3. Hybrid Qdrant search with RRF fusion and pre-retrieval authorization + freshness + privacy filter
+        must_not = [FieldCondition(key="is_active", match=MatchValue(value=False))]
+        if not is_local_llm:
+            must_not.append(FieldCondition(key="strict_local_only", match=MatchValue(value=True)))
         auth_filter = Filter(
             must=[
                 FieldCondition(key="is_approved", match=MatchValue(value=True)),
                 FieldCondition(key="visibility", match=MatchAny(any=list(eff_visibilities))),
-            ]
+            ],
+            must_not=must_not,
         )
         prefetch_dense = Prefetch(
             query=dense_query_vec,
@@ -449,28 +672,42 @@ class OfflineRAGPipeline:
 
         # Authoritative post-retrieval verification before reranking
         from app.core.database import get_documents_auth_map
-        doc_titles = [str((pt.payload or {}).get("doc_title") or "").strip() for pt in raw_points]
-        auth_map = await get_documents_auth_map(doc_titles)
+        lookup_keys = []
+        for pt in raw_points:
+            pl = pt.payload or {}
+            if pl.get("doc_family_id"):
+                lookup_keys.append(str(pl["doc_family_id"]).strip())
+            dt = str(pl.get("doc_title") or "").strip()
+            if dt:
+                lookup_keys.append(dt)
+        auth_map = await get_documents_auth_map(lookup_keys)
         points = []
         for pt in raw_points:
             pl = pt.payload or {}
+            if pl.get("is_active") is False:
+                continue
             if pl.get("is_approved") is not True or pl.get("visibility") not in eff_visibilities:
                 continue
+            if not is_local_llm and pl.get("strict_local_only") is True:
+                continue
+            fam_id = str(pl.get("doc_family_id") or "").strip()
             dt = str(pl.get("doc_title") or "").strip()
-            row = auth_map.get(dt)
+            row = (auth_map.get(fam_id) if fam_id else None) or auth_map.get(dt)
             if row is None or int(row.get("is_approved", 0) or 0) != 1 or row.get("visibility") not in eff_visibilities:
                 continue
-            points.append(pt)
+            if not is_local_llm and bool(int(row.get("strict_local_only", 0) or 0)):
+                continue
+            points.append((pt, row))
         if not points:
             return []
 
         # 4. CrossEncoder reranking (if enabled)
         if cfg.rerank_enabled and cfg.rerank_model:
-            pairs = [(query, pt.payload.get("text", "")) for pt in points]
+            pairs = [(query, pt.payload.get("text", "")) for pt, _ in points]
             try:
                 t_rerank0 = time.perf_counter()
                 encoder = self._get_reranker(cfg.rerank_model, cfg.offline_only)
-                logits = await asyncio.to_thread(encoder.predict, pairs)
+                logits = await asyncio.to_thread(lambda: list(encoder.rerank_pairs(pairs)))
                 rerank_ms = (time.perf_counter() - t_rerank0) * 1000
                 try:
                     from app.core.database import get_telemetry_context, record_usage_background
@@ -484,7 +721,7 @@ class OfflineRAGPipeline:
                         capability="rerank",
                         operation="rerank",
                         provider="local",
-                        model_id=cfg.rerank_model,
+                        model_id=getattr(encoder, "model_name", cfg.rerank_model),
                         input_tokens=rerank_tokens,
                         usage_source="estimated_chars",
                         latency_ms=rerank_ms,
@@ -493,11 +730,11 @@ class OfflineRAGPipeline:
                 except Exception as tel_err:
                     logger.warning(f"[Telemetry] OfflineRAG rerank telemetry failed: {tel_err}")
 
-                scored_candidates: List[Tuple[float, Any]] = []
-                for pt, logit in zip(points, logits):
+                scored_candidates: List[Tuple[float, Any, Dict[str, Any]]] = []
+                for (pt, row), logit in zip(points, logits):
                     prob = 1.0 / (1.0 + math.exp(-float(logit)))
                     if prob >= cfg.rerank_threshold:
-                        scored_candidates.append((prob, pt))
+                        scored_candidates.append((prob, pt, row))
 
                 scored_candidates.sort(key=lambda x: x[0], reverse=True)
                 top_candidates = scored_candidates[:cfg.final_top_k]
@@ -505,12 +742,17 @@ class OfflineRAGPipeline:
                 return [
                     RetrievedChunk(
                         chunk_id=pt.payload.get("chunk_id", str(pt.id)),
-                        doc_title=pt.payload.get("doc_title", ""),
+                        doc_title=row.get("filename") or pt.payload.get("doc_title", ""),
                         section_title=pt.payload.get("section_title", "General"),
                         text=pt.payload.get("text", ""),
                         score=prob,
+                        doc_version=int(row.get("doc_version") or pt.payload.get("doc_version") or 1),
+                        source_locator=pt.payload.get("source_locator") or pt.payload.get("section_title", "General"),
+                        effective_date=row.get("effective_date") or pt.payload.get("effective_date") or str(row.get("updated_at") or "")[:10],
+                        doc_family_id=row.get("doc_family_id") or pt.payload.get("doc_family_id") or "",
+                        display_name=row.get("display_name") or pt.payload.get("display_name") or pt.payload.get("doc_title", ""),
                     )
-                    for prob, pt in top_candidates
+                    for prob, pt, row in top_candidates
                 ]
             except Exception as e:
                 logger.warning(f"[OfflineRAG] Reranking failed with '{cfg.rerank_model}': {e}. Falling back to RRF rank.")
@@ -520,12 +762,17 @@ class OfflineRAGPipeline:
         return [
             RetrievedChunk(
                 chunk_id=pt.payload.get("chunk_id", str(pt.id)),
-                doc_title=pt.payload.get("doc_title", ""),
+                doc_title=row.get("filename") or pt.payload.get("doc_title", ""),
                 section_title=pt.payload.get("section_title", "General"),
                 text=pt.payload.get("text", ""),
                 score=float(getattr(pt, "score", 0.0) or 0.0),
+                doc_version=int(row.get("doc_version") or pt.payload.get("doc_version") or 1),
+                source_locator=pt.payload.get("source_locator") or pt.payload.get("section_title", "General"),
+                effective_date=row.get("effective_date") or pt.payload.get("effective_date") or str(row.get("updated_at") or "")[:10],
+                doc_family_id=row.get("doc_family_id") or pt.payload.get("doc_family_id") or "",
+                display_name=row.get("display_name") or pt.payload.get("display_name") or pt.payload.get("doc_title", ""),
             )
-            for pt in top_points
+            for pt, row in top_points
         ]
 
     async def stream_answer(
@@ -546,10 +793,15 @@ class OfflineRAGPipeline:
             yield "I could not find relevant information in your local documents to answer that."
             return
 
-        # Context assembly citing chunk IDs
+        # Context assembly citing freshness & chunk IDs
         context_parts = []
         for c in chunks:
-            context_parts.append(f"[{c.chunk_id}]\n{c.text}")
+            disp = c.display_name or c.doc_title or "Local Document"
+            loc = c.source_locator or c.section_title or "General"
+            upd = c.effective_date or "N/A"
+            context_parts.append(
+                f"[{c.chunk_id}] [Source: {disp} | v{c.doc_version} | {loc} | Updated: {upd}]\n{c.text}"
+            )
         context_block = "\n\n".join(context_parts)
 
         system_prompt = (
@@ -570,18 +822,51 @@ class OfflineRAGPipeline:
 
         from app.services.local_llm_service import stream_local_chat
 
-        async for token in stream_local_chat(
-            runtime=cfg.chat_runtime,
-            base_url=cfg.chat_base_url,
-            model=cfg.chat_model,
-            messages=messages,
-            max_tokens=cfg.max_tokens,
-            disable_thinking=cfg.disable_thinking,
-            scrub_think_tags=cfg.scrub_think_tags,
-            api_key=cfg.chat_api_key or "",
-            num_ctx=cfg.num_ctx,
-        ):
-            yield token
+        usage_out: Dict[str, Any] = {}
+        collected_tokens: List[str] = []
+        t_llm0 = time.perf_counter()
+        try:
+            async for token in stream_local_chat(
+                runtime=cfg.chat_runtime,
+                base_url=cfg.chat_base_url,
+                model=cfg.chat_model,
+                messages=messages,
+                max_tokens=cfg.max_tokens,
+                disable_thinking=cfg.disable_thinking,
+                scrub_think_tags=cfg.scrub_think_tags,
+                api_key=cfg.chat_api_key or "",
+                num_ctx=cfg.num_ctx,
+                usage_out=usage_out,
+            ):
+                collected_tokens.append(token)
+                yield token
+        finally:
+            try:
+                from app.core.database import get_telemetry_context, record_usage_background
+                ctx = get_telemetry_context()
+                in_tok = int(usage_out.get("input_tokens") or 0)
+                out_tok = int(usage_out.get("output_tokens") or 0)
+                has_exact = bool(usage_out.get("has_usage"))
+                if not has_exact:
+                    in_tok = max(1, len(user_content) // 4)
+                    out_tok = max(0, len("".join(collected_tokens)) // 4)
+                record_usage_background(
+                    request_id=str(uuid.uuid4()),
+                    session_id=ctx.get("session_id"),
+                    user_id=ctx.get("user_id"),
+                    channel=ctx.get("channel") or "text",
+                    capability="llm",
+                    operation="offline_rag_synthesis",
+                    provider="local",
+                    model_id=cfg.chat_model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    usage_source="provider_exact" if has_exact else "estimated_chars",
+                    latency_ms=(time.perf_counter() - t_llm0) * 1000,
+                    status="success",
+                )
+            except Exception as tel_err:
+                logger.warning(f"[Telemetry] OfflineRAG LLM telemetry failed: {tel_err}")
 
 
 # Module Singletons
@@ -621,6 +906,8 @@ def get_offline_rag_pipeline() -> OfflineRAGPipeline:
             offline_client = QdrantClient(path=offline_path)
             _instance = init_offline_rag_pipeline(
                 qdrant_client=offline_client,
+                fastembed_cache_dir=str(getattr(settings, "FASTEMBED_CACHE_DIR", "./.fastembed_cache")),
+                offline_only=bool(getattr(settings, "OFFLINE_MODELS_ONLY", False)),
                 embed_model=getattr(settings, "OFFLINE_EMBED_MODEL", "qwen3-embedding:0.6b"),
                 rerank_model=getattr(settings, "OFFLINE_RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
                 rerank_threshold=getattr(settings, "OFFLINE_RERANK_THRESHOLD", 0.35),

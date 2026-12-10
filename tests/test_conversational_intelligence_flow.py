@@ -127,3 +127,50 @@ class TestConversationalIntelligence:
         assert "Maaf kijiye" not in answer
         assert "did not find" not in answer.lower()
         assert res.get("detected_language") == "en"
+
+    async def test_async_sqlite_checkpointer_persistence_and_delete(self, tmp_path, monkeypatch):
+        """AsyncSqliteSaver restores multi-turn messages across close/re-init and removes them on delete."""
+        from app.graph.workflow import (
+            graph,
+            init_graph_checkpointer,
+            close_graph_checkpointer,
+            delete_graph_checkpoints,
+        )
+
+        ckpt_path = tmp_path / "langgraph_checkpoints.db"
+        monkeypatch.setenv("VOICERAG_CHECKPOINT_DB_PATH", str(ckpt_path))
+        thread_id = "user-test-1::session-persist-1"
+        config = {"configurable": {"thread_id": thread_id}}
+
+        await close_graph_checkpointer()
+        await init_graph_checkpointer()
+        try:
+            res = await graph.ainvoke(
+                {
+                    "raw_query": "Hello, how are you?",
+                    "question": "Hello, how are you?",
+                    "messages": [HumanMessage(content="Hello, how are you?")],
+                    "session_id": "session-persist-1",
+                    "request_id": "req-persist-1",
+                },
+                config=config,
+            )
+            assert res.get("final_answer")
+        finally:
+            await close_graph_checkpointer()
+
+        # Simulate FastAPI process restart: re-initialize checkpointer from SQLite file
+        await init_graph_checkpointer()
+        try:
+            restored = await graph.aget_state(config)
+            restored_msgs = restored.values.get("messages", []) if restored else []
+            assert len(restored_msgs) >= 2
+            assert any("Hello, how are you?" in str(getattr(m, "content", "")) for m in restored_msgs)
+
+            # Verify deletion purges persisted thread checkpoints
+            await delete_graph_checkpoints([thread_id])
+            after_delete = await graph.aget_state(config)
+            after_msgs = after_delete.values.get("messages", []) if after_delete and after_delete.values else []
+            assert after_msgs == []
+        finally:
+            await close_graph_checkpointer()

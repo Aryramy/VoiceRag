@@ -16,9 +16,11 @@ import {
   RefreshCw,
   Users,
   ScrollText,
+  Palette,
 } from "lucide-react";
 import { MetricCard } from "@/components/ui/MetricCard";
 import { Badge } from "@/components/ui/Badge";
+import { useBranding } from "@/context/BrandingContext";
 
 interface OverviewData {
   analytics: {
@@ -36,6 +38,7 @@ interface OverviewData {
 }
 
 export default function AdminOverviewPage() {
+  const { branding } = useBranding();
   const [data, setData] = useState<OverviewData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -86,10 +89,10 @@ export default function AdminOverviewPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-6">
         <div>
           <h1 className="font-serif text-2xl font-bold text-content-primary">
-            Control Plane Overview
+            {branding.admin_portal_title} Overview
           </h1>
           <p className="text-xs sm:text-sm text-content-muted mt-1">
-            System status, grounding telemetry, and administrative controls for VoiceRag.
+            System status, grounding telemetry, and administrative controls for {branding.app_title}.
           </p>
         </div>
 
@@ -294,6 +297,29 @@ export default function AdminOverviewPage() {
             </div>
             <div className="pt-4 text-[11px] font-medium text-accent">
               Run diagnostics →
+            </div>
+          </Link>
+
+          <Link
+            href="/admin/branding"
+            className="p-5 rounded-xl border border-border bg-surface hover:bg-surface-hover hover:border-accent/40 transition-all group flex flex-col justify-between"
+          >
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="p-2 rounded-lg bg-accent/10 text-accent">
+                  <Palette className="w-5 h-5" />
+                </div>
+                <ArrowRight className="w-4 h-4 text-content-muted group-hover:text-accent group-hover:translate-x-0.5 transition-all" />
+              </div>
+              <div className="font-semibold text-sm text-content-primary">
+                Enterprise Branding &amp; Theme
+              </div>
+              <p className="text-xs text-content-muted">
+                Customize logos, brand colors, workspace welcome prompts, AI disclaimers, and legal/support links.
+              </p>
+            </div>
+            <div className="pt-4 text-[11px] font-medium text-accent">
+              Customize branding →
             </div>
           </Link>
         </div>

@@ -14,7 +14,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-import pymupdf
 import pytest
 from playwright.sync_api import sync_playwright
 
@@ -23,12 +22,49 @@ FRONTEND_DIR = ROOT_DIR / "frontend"
 
 
 def _make_pdf_bytes(title: str, body: str) -> bytes:
-    doc = pymupdf.open()
-    page = doc.new_page()
-    page.insert_text((72, 72), f"{title}\n\n{body}", fontsize=11)
-    raw = doc.tobytes()
-    doc.close()
-    return raw
+    def _esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    lines = [title, ""] + [line.strip() for line in body.splitlines() if line.strip()]
+    wrapped: list[str] = []
+    for ln in lines:
+        if len(ln) <= 85:
+            wrapped.append(ln)
+        else:
+            words = ln.split()
+            cur = ""
+            for w in words:
+                if cur and len(cur) + 1 + len(w) > 85:
+                    wrapped.append(cur)
+                    cur = w
+                else:
+                    cur = f"{cur} {w}".strip()
+            if cur:
+                wrapped.append(cur)
+
+    ops = ["BT", "/F1 11 Tf", "72 740 Td", "14 TL"]
+    for idx, ln in enumerate(wrapped):
+        ops.append(f"({_esc(ln)}) Tj" if idx == 0 else f"T* ({_esc(ln)}) Tj")
+    ops.append("ET")
+    stream_bytes = ("\n".join(ops)).encode("latin-1", errors="replace")
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"\nendstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_start = len(buf)
+    buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_start}\n%%EOF\n".encode("ascii"))
+    return bytes(buf)
 
 
 def _wait_for_http(url: str, timeout: float = 45.0) -> None:

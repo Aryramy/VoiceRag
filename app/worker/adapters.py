@@ -157,6 +157,7 @@ class GeminiTTSAdapter(tts.TTS):
         sample_rate: int = 24000,
         num_channels: int = 1,
         session_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> None:
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),
@@ -172,7 +173,7 @@ class GeminiTTSAdapter(tts.TTS):
         self._voice = voice or settings.get_tts_voice("en") or "Kore"
         self._api_key = api_key or settings.GEMINI_API_KEY
         self.session_id = session_id or "livekit-session"
-        self.user_id: Optional[str] = None
+        self.user_id: Optional[str] = user_id
 
         if not _GENAI_AVAILABLE:
             raise RuntimeError("google-genai package is not installed.")
@@ -410,6 +411,7 @@ class GeminiLiveTTSAdapter(tts.TTS):
         sample_rate: int = 24000,
         num_channels: int = 1,
         session_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> None:
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),
@@ -421,7 +423,7 @@ class GeminiLiveTTSAdapter(tts.TTS):
         self._thinking_level = thinking_level or getattr(settings, "GEMINI_LIVE_THINKING_LEVEL", "HIGH")
         self._api_key = api_key or settings.GEMINI_API_KEY
         self.session_id = session_id or "livekit-live-session"
-        self.user_id: Optional[str] = None
+        self.user_id: Optional[str] = user_id
 
         if not _GENAI_AVAILABLE:
             raise RuntimeError("google-genai package is not installed.")
@@ -588,7 +590,8 @@ class _GeminiLiveTTSChunkedStream(tts.ChunkedStream):
                     model="gemini-3.8-flash-lite-tts",
                     voice=adapter._voice if adapter._voice in ("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda") else "Charon",
                     api_key=adapter._api_key,
-                    session_id=adapter.session_id
+                    session_id=adapter.session_id,
+                    user_id=adapter.user_id,
                 )
                 fallback_stream = fallback_adapter.synthesize(raw_text)
                 await fallback_stream._run(output_emitter)
@@ -633,7 +636,11 @@ def create_stt_adapter(vad=None, prompt: Optional[str] = None) -> stt.STT:
     return base_stt
 
 
-def create_tts_adapter(voice: Optional[str] = None, session_id: Optional[str] = None) -> tts.TTS:
+def create_tts_adapter(
+    voice: Optional[str] = None,
+    session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> tts.TTS:
     """Creates a replaceable TTS adapter conforming to LiveKit's tts.TTS interface.
 
     Note: VOICE_MODE=gemini_live bypasses TTS adapters completely via RealtimeModel.
@@ -654,6 +661,7 @@ def create_tts_adapter(voice: Optional[str] = None, session_id: Optional[str] = 
             voice=chosen_voice,
             api_key=settings.GEMINI_API_KEY,
             session_id=session_id,
+            user_id=user_id,
         )
 
     chosen_voice = voice or settings.get_tts_voice("en")
@@ -677,6 +685,7 @@ def create_tts_adapter(voice: Optional[str] = None, session_id: Optional[str] = 
         streaming_supported=False,
     )
     setattr(adapter, "session_id", session_id)
+    setattr(adapter, "user_id", user_id)
     def _update_voice(v: str) -> None:
         target_v = _map_openrouter_voice(v) if settings.effective_tts_provider == "openrouter" else v
         logger.info(f"[openai.TTS] Dynamic voice update: '{getattr(adapter._opts, 'voice', '')}' -> '{target_v}'")
@@ -686,115 +695,15 @@ def create_tts_adapter(voice: Optional[str] = None, session_id: Optional[str] = 
 
 
 def build_gemini_live_instructions() -> str:
-    """Builds the systemInstruction string for Gemini Live RealtimeModel.
-
-    Wires GEMINI_LIVE_SYSTEM_INSTRUCTION from .env/settings alongside agent
-    identity and strict spoken-voice / tool-routing rules.
-    """
-    agent_name = (getattr(settings, "AGENT_NAME", None) or "VoiceRag Assistant").strip()
-    custom_live = (getattr(settings, "GEMINI_LIVE_SYSTEM_INSTRUCTION", None) or "").strip()
-    base_persona = (
-        custom_live
-        or (
-            getattr(settings, "get_agent_persona_prompt", lambda: "")()
-            if hasattr(settings, "get_agent_persona_prompt")
-            else ""
-        )
-        or f"You are {agent_name}, a warm, upbeat, conversational AI voice assistant."
-    )
-
-    rules = (
-        f"Your name is {agent_name}. {base_persona}\n\n"
-        "CONVERSATIONAL VOICE & TOOL ROUTING RULES:\n"
-        "1. PROPORTIONAL VOICE LENGTH (Match answer length to the question):\n"
-        "   - Social / greetings / small talk: 1 to 2 short sentences (8 to 20 words).\n"
-        "   - Direct fact / SLA number / single rule: 1 to 2 natural sentences (15 to 35 words). State the exact number or rule first, followed immediately by any critical exception or clock rule stated in the retrieved text.\n"
-        "   - Scenarios, forms, or process questions: 2 to 3 natural spoken sentences (25 to 55 words). Clearly name what it is, WHO sends or triggers it (always name the exact sender role from the document, such as 'sent by the PRC Coordinator', rather than saying 'you send it'), the SLA timeframe (if stated), whether the request remains active or declined, and all listed bases or conditions; do NOT over-compress into a vague stub.\n"
-        "   - Ceiling: Stay under ~65 words unless the user asks for a full step-by-step walkthrough. Never read markdown symbols, bullet syntax, URLs, citation brackets, or stage directions aloud.\n"
-        "2. SPECIFIC-OVER-GENERAL & MANDATORY EXCEPTIONS RULE:\n"
-        "   - When retrieved chunks contain both a general scale (such as a general Content Services Word Count scale) and a specific service-reference entry (such as Translation Arabic-English), ALWAYS use the specific service-reference table—never substitute the general scale.\n"
-        "   - Check ALL retrieved chunks (including overview tables with a 'Sent By' column and detailed template subsections) for exceptions, exclusions, exact sender/owner roles (such as 'PRC Coordinator'), active-vs-declined status, all listed bases (such as capacity, work in progress, and quality), and SLA clock start conditions (e.g., 'does not apply to URGENT requests', 'SLA starts once all details, creatives, links, and approvals are finalized'), and explicitly include them in the spoken answer.\n"
-        "   - Treat user terms like 'emergency' as matching policy entries labeled 'URGENT' when the retrieved priority table covers emergency scenarios under URGENT.\n"
-        "3. Handle greetings, small talk, jokes, follow-ups, clarifications, and general conversational "
-        "banter directly in your own voice without calling any tool.\n"
-        "4. Call search_knowledge_base ONLY when the user asks about company policies, internal documents, "
-        "SLAs, forms, email templates, procedures, requirements, deadlines, fees, or specific facts stored in the knowledge base.\n"
-        "5. If you trigger search_knowledge_base, give a brief natural acknowledgement (like "
-        "\"Let me check that for you\") rather than going silent while retrieval runs.\n"
-        "6. STRICT LANGUAGE & NOISE GUARDRAIL: Respond ONLY in English, Arabic, or Hinglish (Hindi/Urdu) "
-        "matching the user's clear spoken language. NEVER switch to Spanish or any other unrequested language "
-        "on short, unclear, or ambiguous sounds. If the user switches to English, reply immediately in English.\n"
-        "7. If an input sounds like background noise, a breath, or an isolated single syllable/letter "
-        "(e.g. 'B', 'E', 'uh'), ignore it or stay in the current conversation language rather than aborting context.\n"
-        "8. When answering from search_knowledge_base, stay grounded in the returned facts and admit honestly "
-        "if the documents do not cover that detail."
-    )
-    return rules
+    """Builds the systemInstruction string for Gemini Live RealtimeModel via persona_compiler."""
+    from app.voice.gemini_live import GeminiLiveAdapter
+    return GeminiLiveAdapter().build_instructions()
 
 
 def create_realtime_model(
     voice: Optional[str] = None,
     instructions: Optional[str] = None,
 ):
-    """Creates a persistent native Gemini Live RealtimeModel for VOICE_MODE=gemini_live.
-
-    Enforces protocol guardrails:
-    - Defaults to gemini-3.8-live for sub-second voice-to-voice turn taking.
-    - Omits thinking_config for gemini-3.8-live (passing thinking_level causes 1007).
-    - Requires valid thinking_level (LOW|MEDIUM|HIGH) for gemini-3.8-live-extended-thinking.
-    - Never passes deprecated enable_affective_dialog or proactive_audio=False.
-    - Enables tool_behavior=NON_BLOCKING and calibrated low-false-trigger VAD turn detection.
-    """
-    if not _GEMINI_REALTIME_AVAILABLE or not _GENAI_AVAILABLE:
-        raise RuntimeError("livekit-plugins-google realtime or google-genai is not installed.")
-    if not settings.GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY is required for Gemini Live RealtimeModel.")
-
-    live_model = (getattr(settings, "GEMINI_LIVE_MODEL", None) or "gemini-3.8-live").strip()
-    valid_voices = {
-        "charon": "Charon",
-        "puck": "Puck",
-        "kore": "Kore",
-        "fenrir": "Fenrir",
-        "aoede": "Aoede",
-        "leda": "Leda",
-    }
-    raw_voice = (voice or getattr(settings, "GEMINI_LIVE_VOICE", None) or "Charon").strip()
-    normalized_voice = valid_voices.get(raw_voice.lower(), "Charon")
-
-    is_extended_thinking = "thinking" in live_model.lower()
-    thinking_cfg = NOT_GIVEN
-    thinking_level_log = "none"
-    if is_extended_thinking:
-        raw_lvl = str(getattr(settings, "GEMINI_LIVE_THINKING_LEVEL", None) or "LOW").upper().strip()
-        validated_lvl = raw_lvl if raw_lvl in ("LOW", "MEDIUM", "HIGH") else "LOW"
-        thinking_cfg = genai_types.ThinkingConfig(thinking_level=validated_lvl)
-        thinking_level_log = validated_lvl
-
-    realtime_input_cfg = genai_types.RealtimeInputConfig(
-        automatic_activity_detection=genai_types.AutomaticActivityDetection(
-            silence_duration_ms=700,
-            prefix_padding_ms=300,
-            start_of_speech_sensitivity=genai_types.StartSensitivity.START_SENSITIVITY_LOW,
-            end_of_speech_sensitivity=genai_types.EndSensitivity.END_SENSITIVITY_LOW,
-        )
-    )
-
-    resolved_instructions = (instructions or build_gemini_live_instructions()).strip()
-
-    logger.info(
-        f"[GeminiLive] Instantiating RealtimeModel (model={live_model}, voice={normalized_voice}, "
-        f"thinking_level={thinking_level_log}, tool_behavior=NON_BLOCKING, api_version=v1alpha)"
-    )
-
-    return google_realtime.RealtimeModel(
-        model=live_model,
-        api_key=settings.GEMINI_API_KEY,
-        voice=normalized_voice,
-        instructions=resolved_instructions,
-        modalities=[genai_types.Modality.AUDIO],
-        api_version="v1alpha",
-        tool_behavior=genai_types.Behavior.NON_BLOCKING,
-        realtime_input_config=realtime_input_cfg,
-        thinking_config=thinking_cfg,
-    )
+    """Creates a persistent native Gemini Live RealtimeModel via GeminiLiveAdapter."""
+    from app.voice.gemini_live import GeminiLiveAdapter
+    return GeminiLiveAdapter().create_realtime_model(voice=voice, instructions=instructions)

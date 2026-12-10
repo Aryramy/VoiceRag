@@ -2,12 +2,18 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Check,
+  Coins,
   Copy,
+  Gauge,
   KeyRound,
   MailPlus,
+  PlusCircle,
   RefreshCw,
+  RotateCcw,
   Shield,
+  SlidersHorizontal,
   Trash2,
   UserCheck,
   UserMinus,
@@ -19,6 +25,37 @@ import { Badge } from "@/components/ui/Badge";
 import { Modal } from "@/components/ui/Modal";
 import { Toast } from "@/components/ui/Toast";
 
+type QuotaMode = "daily" | "weekly" | "monthly" | "lifetime";
+type QuotaEnforcement = "hard_block" | "soft_warn";
+
+interface UserQuotaSummary {
+  user_id: string;
+  has_quota_row: boolean;
+  quota_mode: QuotaMode;
+  period_key: string;
+  max_spend_usd: number | null;
+  bonus_spend_usd: number;
+  effective_max_spend_usd: number | null;
+  used_spend_usd: number;
+  remaining_spend_usd: number | null;
+  spend_pct: number | null;
+  max_tokens: number | null;
+  bonus_tokens: number;
+  effective_max_tokens: number | null;
+  used_tokens: number;
+  remaining_tokens: number | null;
+  tokens_pct: number | null;
+  enforcement_mode: QuotaEnforcement;
+  warning_threshold_pct: number;
+  count_local_tokens: boolean;
+  period_reset_at?: string | null;
+  is_paused: boolean;
+  status: "unlimited" | "ok" | "warning" | "exceeded_soft" | "blocked" | "paused";
+  allowed: boolean;
+  reason?: string | null;
+  bonus_cleared?: boolean;
+}
+
 interface UserRecord {
   id: string;
   email: string;
@@ -28,6 +65,7 @@ interface UserRecord {
   token_version: number;
   created_at: string;
   last_login_at?: string | null;
+  quota?: UserQuotaSummary | null;
 }
 
 interface InvitationRecord {
@@ -65,12 +103,50 @@ export default function AdminUsersPage() {
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
 
+  // Invite initial quota & global defaults state
+  const [showInviteQuota, setShowInviteQuota] = useState(false);
+  const [invQuotaMode, setInvQuotaMode] = useState<QuotaMode>("monthly");
+  const [invMaxSpendUsd, setInvMaxSpendUsd] = useState("");
+  const [invMaxTokens, setInvMaxTokens] = useState("");
+  const [invEnforcement, setInvEnforcement] = useState<QuotaEnforcement>("hard_block");
+  const [invWarnPct, setInvWarnPct] = useState("80");
+  const [invCountLocal, setInvCountLocal] = useState(false);
+
+  // Global defaults modal
+  const [defaultsModalOpen, setDefaultsModalOpen] = useState(false);
+  const [defMode, setDefMode] = useState<QuotaMode>("monthly");
+  const [defUsd, setDefUsd] = useState("");
+  const [defTokens, setDefTokens] = useState("");
+  const [defEnforcement, setDefEnforcement] = useState<QuotaEnforcement>("hard_block");
+  const [defWarnPct, setDefWarnPct] = useState("80");
+  const [defCountLocal, setDefCountLocal] = useState(false);
+  const [defSaving, setDefSaving] = useState(false);
+
+  // Edit user quota modal
+  const [quotaEditUser, setQuotaEditUser] = useState<UserRecord | null>(null);
+  const [qMode, setQMode] = useState<QuotaMode>("monthly");
+  const [qUsd, setQUsd] = useState("");
+  const [qTokens, setQTokens] = useState("");
+  const [qEnforcement, setQEnforcement] = useState<QuotaEnforcement>("hard_block");
+  const [qWarnPct, setQWarnPct] = useState("80");
+  const [qCountLocal, setQCountLocal] = useState(false);
+  const [qPaused, setQPaused] = useState(false);
+  const [qSaving, setQSaving] = useState(false);
+
+  // Top-up & Reset modals
+  const [topupUser, setTopupUser] = useState<UserRecord | null>(null);
+  const [topupUsd, setTopupUsd] = useState("5.00");
+  const [topupTokens, setTopupTokens] = useState("0");
+  const [resetUserTarget, setResetUserTarget] = useState<UserRecord | null>(null);
+  const [resetClearBonus, setResetClearBonus] = useState(false);
+
   const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [uRes, iRes] = await Promise.all([
+      const [uRes, iRes, sRes] = await Promise.all([
         authFetch("/api/admin/users"),
         authFetch("/api/admin/invitations"),
+        authFetch("/api/settings"),
       ]);
       if (uRes.ok) {
         const uData = await uRes.json();
@@ -79,6 +155,28 @@ export default function AdminUsersPage() {
       if (iRes.ok) {
         const iData = await iRes.json();
         setInvitations(Array.isArray(iData) ? iData : []);
+      }
+      if (sRes.ok) {
+        const sData = await sRes.json();
+        const eff = sData?.effective || {};
+        const modeVal = (eff.default_quota_mode || "monthly") as QuotaMode;
+        const usdVal = String(eff.default_quota_max_spend_usd ?? "");
+        const tokVal = String(eff.default_quota_max_tokens ?? "");
+        const enfVal = (eff.default_quota_enforcement || "hard_block") as QuotaEnforcement;
+        const warnVal = String(eff.default_quota_warning_pct ?? 80);
+        const locVal = Boolean(eff.default_quota_count_local_tokens);
+        setDefMode(modeVal);
+        setDefUsd(usdVal);
+        setDefTokens(tokVal);
+        setDefEnforcement(enfVal);
+        setDefWarnPct(warnVal);
+        setDefCountLocal(locVal);
+        setInvQuotaMode(modeVal);
+        setInvMaxSpendUsd(usdVal);
+        setInvMaxTokens(tokVal);
+        setInvEnforcement(enfVal);
+        setInvWarnPct(warnVal);
+        setInvCountLocal(locVal);
       }
     } catch (err: any) {
       setToast({ message: err?.message || "Failed to load users", type: "error" });
@@ -106,6 +204,22 @@ export default function AdminUsersPage() {
       if (inviteRole === "admin" && confirmPassword) {
         payload.confirm_password = confirmPassword;
       }
+      if (showInviteQuota) {
+        const parsedUsd = invMaxSpendUsd.trim() !== "" ? Number(invMaxSpendUsd) : null;
+        const parsedTok = invMaxTokens.trim() !== "" ? parseInt(invMaxTokens, 10) : null;
+        if ((parsedUsd !== null && Number.isNaN(parsedUsd)) || (parsedTok !== null && Number.isNaN(parsedTok))) {
+          throw new Error("Invalid initial quota spend or token number.");
+        }
+        payload.initial_quota = {
+          quota_mode: invQuotaMode,
+          max_spend_usd: parsedUsd,
+          max_tokens: parsedTok,
+          enforcement_mode: invEnforcement,
+          warning_threshold_pct: Math.max(1, Math.min(99, parseInt(invWarnPct || "80", 10) || 80)),
+          count_local_tokens: invCountLocal,
+          is_paused: false,
+        };
+      }
       const res = await authFetch("/api/admin/invitations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -125,6 +239,128 @@ export default function AdminUsersPage() {
       setToast({ message: err?.message || "Failed to issue invitation", type: "error" });
     } finally {
       setIsSendingInvite(false);
+    }
+  };
+
+  const openEditQuota = (u: UserRecord) => {
+    const q = u.quota;
+    setQuotaEditUser(u);
+    setQMode((q?.quota_mode || "monthly") as QuotaMode);
+    setQUsd(q?.max_spend_usd !== null && q?.max_spend_usd !== undefined ? String(q.max_spend_usd) : "");
+    setQTokens(q?.max_tokens !== null && q?.max_tokens !== undefined ? String(q.max_tokens) : "");
+    setQEnforcement((q?.enforcement_mode || "hard_block") as QuotaEnforcement);
+    setQWarnPct(String(q?.warning_threshold_pct ?? 80));
+    setQCountLocal(Boolean(q?.count_local_tokens));
+    setQPaused(Boolean(q?.is_paused));
+  };
+
+  const handleSaveUserQuota = async () => {
+    if (!quotaEditUser) return;
+    setQSaving(true);
+    try {
+      const parsedUsd = qUsd.trim() !== "" ? Number(qUsd) : null;
+      const parsedTok = qTokens.trim() !== "" ? parseInt(qTokens, 10) : null;
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(quotaEditUser.id)}/quota`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          quota_mode: qMode,
+          max_spend_usd: parsedUsd !== null && !Number.isNaN(parsedUsd) ? parsedUsd : null,
+          max_tokens: parsedTok !== null && !Number.isNaN(parsedTok) ? parsedTok : null,
+          enforcement_mode: qEnforcement,
+          warning_threshold_pct: Math.max(1, Math.min(99, parseInt(qWarnPct || "80", 10) || 80)),
+          count_local_tokens: qCountLocal,
+          is_paused: qPaused,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Failed to save quota.");
+      setToast({
+        message: data.bonus_cleared
+          ? `Quota saved for ${quotaEditUser.email} (stale bonus credits cleared on mode change)`
+          : `Quota saved for ${quotaEditUser.email}`,
+        type: "success",
+      });
+      setQuotaEditUser(null);
+      await loadData();
+    } catch (err: any) {
+      setToast({ message: err?.message || "Failed to save quota", type: "error" });
+    } finally {
+      setQSaving(false);
+    }
+  };
+
+  const handleApplyTopup = async () => {
+    if (!topupUser) return;
+    setQSaving(true);
+    try {
+      const addUsd = Math.max(0, Number(topupUsd || 0) || 0);
+      const addTok = Math.max(0, parseInt(topupTokens || "0", 10) || 0);
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(topupUser.id)}/quota/topup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ add_spend_usd: addUsd, add_tokens: addTok }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Failed to apply top-up.");
+      setToast({ message: `Top-up applied to ${topupUser.email}`, type: "success" });
+      setTopupUser(null);
+      await loadData();
+    } catch (err: any) {
+      setToast({ message: err?.message || "Top-up failed", type: "error" });
+    } finally {
+      setQSaving(false);
+    }
+  };
+
+  const handleConfirmResetWindow = async () => {
+    if (!resetUserTarget) return;
+    setQSaving(true);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(resetUserTarget.id)}/quota/reset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_bonus: resetClearBonus }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Failed to reset usage window.");
+      setToast({ message: `Usage window reset for ${resetUserTarget.email}`, type: "success" });
+      setResetUserTarget(null);
+      setResetClearBonus(false);
+      await loadData();
+    } catch (err: any) {
+      setToast({ message: err?.message || "Reset failed", type: "error" });
+    } finally {
+      setQSaving(false);
+    }
+  };
+
+  const handleSaveGlobalDefaults = async () => {
+    setDefSaving(true);
+    try {
+      const res = await authFetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settings: {
+            DEFAULT_QUOTA_MODE: defMode,
+            DEFAULT_QUOTA_MAX_SPEND_USD: defUsd.trim(),
+            DEFAULT_QUOTA_MAX_TOKENS: defTokens.trim(),
+            DEFAULT_QUOTA_ENFORCEMENT: defEnforcement,
+            DEFAULT_QUOTA_WARNING_PCT: String(Math.max(1, Math.min(99, parseInt(defWarnPct || "80", 10) || 80))),
+            DEFAULT_QUOTA_COUNT_LOCAL_TOKENS: defCountLocal ? "true" : "false",
+          },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Failed to update default quota settings.");
+      setToast({ message: "Global invite quota defaults updated", type: "success" });
+      setDefaultsModalOpen(false);
+      await loadData();
+    } catch (err: any) {
+      setToast({ message: err?.message || "Failed to save defaults", type: "error" });
+    } finally {
+      setDefSaving(false);
     }
   };
 
@@ -354,6 +590,108 @@ export default function AdminUsersPage() {
               />
             </div>
           )}
+
+          {/* Optional Initial Quota & Global Defaults */}
+          <div className="pt-2 border-t border-border/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setShowInviteQuota((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-accent hover:underline font-medium"
+            >
+              <Gauge className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{showInviteQuota ? "Hide Initial Quota Override" : "Customize Initial Usage Quota"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDefaultsModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-canvas hover:bg-surface-hover text-content-secondary"
+            >
+              <SlidersHorizontal className="w-3 h-3" aria-hidden="true" />
+              <span>Global Invite Defaults</span>
+            </button>
+          </div>
+
+          {!showInviteQuota && (
+            <p className="text-[11px] text-content-muted">
+              {inviteRole === "admin"
+                ? "Admin invites default to Unlimited unless you set an explicit override above."
+                : defUsd || defTokens
+                ? `Standard user invites inherit global defaults (${defMode}, ${defUsd ? `$${defUsd}` : "no USD cap"}, ${defTokens ? `${defTokens} tok` : "no token cap"}).`
+                : "Standard user invites currently default to Unlimited (configure Global Invite Defaults to auto-cap new users)."}
+            </p>
+          )}
+
+          {showInviteQuota && (
+            <div className="p-3.5 rounded-xl bg-surface-subtle/60 border border-border grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block text-content-muted mb-1">Mode</label>
+                <select
+                  value={invQuotaMode}
+                  onChange={(e) => setInvQuotaMode(e.target.value as QuotaMode)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+                >
+                  <option value="monthly">Monthly Budget</option>
+                  <option value="weekly">Weekly Budget</option>
+                  <option value="daily">Daily Budget</option>
+                  <option value="lifetime">One-Time Lifetime Credits</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-content-muted mb-1">Max Spend USD (blank = unlimited)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="e.g. 5.00"
+                  value={invMaxSpendUsd}
+                  onChange={(e) => setInvMaxSpendUsd(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+                />
+              </div>
+              <div>
+                <label className="block text-content-muted mb-1">Max Tokens (blank = unlimited)</label>
+                <input
+                  type="number"
+                  step="1000"
+                  min="0"
+                  placeholder="e.g. 250000"
+                  value={invMaxTokens}
+                  onChange={(e) => setInvMaxTokens(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+                />
+              </div>
+              <div>
+                <label className="block text-content-muted mb-1">Enforcement</label>
+                <select
+                  value={invEnforcement}
+                  onChange={(e) => setInvEnforcement(e.target.value as QuotaEnforcement)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+                >
+                  <option value="hard_block">Hard Block</option>
+                  <option value="soft_warn">Soft Warn Only</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-content-muted mb-1">Warning Threshold (%)</label>
+                <input
+                  type="number"
+                  min="1"
+                  max="99"
+                  value={invWarnPct}
+                  onChange={(e) => setInvWarnPct(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+                />
+              </div>
+              <label className="flex items-center gap-2 pt-5 cursor-pointer text-content-secondary">
+                <input
+                  type="checkbox"
+                  checked={invCountLocal}
+                  onChange={(e) => setInvCountLocal(e.target.checked)}
+                />
+                <span>Count local free tokens</span>
+              </label>
+            </div>
+          )}
         </form>
 
         {createdInviteUrl && (
@@ -404,7 +742,7 @@ export default function AdminUsersPage() {
                   <th className="py-3 px-4">User</th>
                   <th className="py-3 px-4">Role</th>
                   <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4">Session Ver.</th>
+                  <th className="py-3 px-4">Quota &amp; Usage</th>
                   <th className="py-3 px-4">Last Login</th>
                   <th className="py-3 px-4 text-right">Controls</th>
                 </tr>
@@ -413,6 +751,22 @@ export default function AdminUsersPage() {
                 {users.map((u) => {
                   const isSelf = currentUser?.id === u.id;
                   const busy = updatingUserId === u.id;
+                  const q = u.quota;
+                  const maxPct = Math.min(100, Math.max(q?.spend_pct ?? 0, q?.tokens_pct ?? 0));
+                  const barColor =
+                    q?.status === "blocked" || q?.status === "paused"
+                      ? "bg-danger"
+                      : q?.status === "warning" || q?.status === "exceeded_soft"
+                      ? "bg-warning"
+                      : "bg-success";
+                  const qBadgeVariant: "info" | "approved" | "warning" | "danger" | "neutral" =
+                    !q || q.status === "unlimited"
+                      ? "neutral"
+                      : q.status === "blocked" || q.status === "paused"
+                      ? "danger"
+                      : q.status === "warning" || q.status === "exceeded_soft"
+                      ? "warning"
+                      : "approved";
                   return (
                     <tr key={u.id} data-testid={`user-row-${u.email}`} className="hover:bg-surface-hover/50">
                       <th scope="row" className="py-3 px-4 font-normal text-left">
@@ -431,12 +785,78 @@ export default function AdminUsersPage() {
                           {u.is_active ? "Active" : "Deactivated"}
                         </Badge>
                       </td>
-                      <td className="py-3 px-4 font-mono text-content-muted">v{u.token_version}</td>
+                      <td className="py-3 px-4 min-w-[200px]">
+                        {q && q.has_quota_row ? (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="font-mono uppercase text-[10px] text-content-muted">
+                                {q.quota_mode === "lifetime" ? "Credits" : q.quota_mode}
+                              </span>
+                              <Badge variant={qBadgeVariant}>{q.status.replace("_", " ")}</Badge>
+                            </div>
+                            <div className="text-[11px] font-mono text-content-secondary">
+                              {q.effective_max_spend_usd !== null
+                                ? `$${q.used_spend_usd.toFixed(2)} / $${q.effective_max_spend_usd.toFixed(2)}`
+                                : q.effective_max_tokens !== null
+                                ? `${q.used_tokens.toLocaleString()} / ${q.effective_max_tokens.toLocaleString()} tok`
+                                : `$${q.used_spend_usd.toFixed(2)} (No limit)`}
+                            </div>
+                            {(q.effective_max_spend_usd !== null || q.effective_max_tokens !== null) && (
+                              <div className="w-full h-1.5 rounded-full bg-surface-subtle overflow-hidden">
+                                <div className={`h-full ${barColor}`} style={{ width: `${maxPct}%` }} />
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-content-muted font-mono">Unlimited</span>
+                        )}
+                      </td>
                       <td className="py-3 px-4 text-content-muted">
                         {u.last_login_at ? new Date(u.last_login_at).toLocaleString() : "Never"}
                       </td>
                       <td className="py-3 px-4 text-right">
-                        <div className="inline-flex items-center gap-2">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditQuota(u)}
+                            data-testid={`edit-quota-${u.email}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-border bg-canvas hover:bg-surface-hover text-[11px]"
+                            title="Configure spend & token quota"
+                          >
+                            <Gauge className="w-3 h-3 text-accent" aria-hidden="true" />
+                            <span>Quota</span>
+                          </button>
+                          {q?.has_quota_row && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTopupUser(u);
+                                  setTopupUsd("5.00");
+                                  setTopupTokens("0");
+                                }}
+                                data-testid={`topup-quota-${u.email}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-success/40 text-success hover:bg-success/10 text-[11px]"
+                                title="Grant one-off Spend USD or Token top-up"
+                              >
+                                <PlusCircle className="w-3 h-3" aria-hidden="true" />
+                                <span>Top-Up</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResetUserTarget(u);
+                                  setResetClearBonus(false);
+                                }}
+                                data-testid={`reset-quota-${u.email}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-border text-content-secondary hover:bg-surface-hover text-[11px]"
+                                title="Non-destructive window reset"
+                              >
+                                <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                                <span>Reset</span>
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
                             disabled={busy || isSelf}
@@ -660,6 +1080,249 @@ export default function AdminUsersPage() {
         isConfirming={isConfirmingDelete}
         onConfirm={handleCleanupInvitations}
       />
+
+      <Modal
+        isOpen={Boolean(quotaEditUser)}
+        onClose={() => setQuotaEditUser(null)}
+        title={`Edit Quota — ${quotaEditUser?.full_name || ""}`}
+        description={`Configure Spend (USD) & Token quota for ${quotaEditUser?.email}.`}
+        confirmText="Save Quota"
+        confirmVariant="primary"
+        isConfirming={qSaving}
+        onConfirm={handleSaveUserQuota}
+      >
+        <div className="space-y-3 text-xs">
+          {quotaEditUser?.quota?.has_quota_row &&
+            quotaEditUser.quota.quota_mode !== qMode &&
+            ((quotaEditUser.quota.bonus_spend_usd || 0) > 0 || (quotaEditUser.quota.bonus_tokens || 0) > 0) && (
+              <div className="p-2.5 rounded-lg bg-warning/15 border border-warning/40 text-warning flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  Changing quota mode from <strong>{quotaEditUser.quota.quota_mode}</strong> to{" "}
+                  <strong>{qMode}</strong> will clear existing bonus credits ($
+                  {quotaEditUser.quota.bonus_spend_usd.toFixed(2)} /{" "}
+                  {quotaEditUser.quota.bonus_tokens.toLocaleString()} tok).
+                </span>
+              </div>
+            )}
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-content-muted mb-1">Quota Mode</label>
+              <select
+                value={qMode}
+                onChange={(e) => setQMode(e.target.value as QuotaMode)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              >
+                <option value="monthly">Monthly Budget</option>
+                <option value="weekly">Weekly Budget</option>
+                <option value="daily">Daily Budget</option>
+                <option value="lifetime">Lifetime Credits</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-content-muted mb-1">Enforcement Mode</label>
+              <select
+                value={qEnforcement}
+                onChange={(e) => setQEnforcement(e.target.value as QuotaEnforcement)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              >
+                <option value="hard_block">Hard Block</option>
+                <option value="soft_warn">Soft Warn Only</option>
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-content-muted mb-1">Max Spend USD (blank = unlimited)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="Unlimited"
+                value={qUsd}
+                onChange={(e) => setQUsd(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              />
+            </div>
+            <div>
+              <label className="block text-content-muted mb-1">Max Tokens (blank = unlimited)</label>
+              <input
+                type="number"
+                step="1000"
+                min="0"
+                placeholder="Unlimited"
+                value={qTokens}
+                onChange={(e) => setQTokens(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3 items-center">
+            <div>
+              <label className="block text-content-muted mb-1">Warning Threshold (%)</label>
+              <input
+                type="number"
+                min="1"
+                max="99"
+                value={qWarnPct}
+                onChange={(e) => setQWarnPct(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              />
+            </div>
+            <label className="flex items-center gap-2 pt-4 cursor-pointer">
+              <input type="checkbox" checked={qCountLocal} onChange={(e) => setQCountLocal(e.target.checked)} />
+              <span>Count local free tokens</span>
+            </label>
+          </div>
+          <label className="flex items-center gap-2 p-2.5 rounded-lg border border-danger/30 bg-danger/5 text-danger-content cursor-pointer">
+            <input type="checkbox" checked={qPaused} onChange={(e) => setQPaused(e.target.checked)} />
+            <span>Pause account usage immediately (blocks all chat &amp; voice)</span>
+          </label>
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(topupUser)}
+        onClose={() => setTopupUser(null)}
+        title={`Top-Up Credits — ${topupUser?.full_name || ""}`}
+        description={
+          topupUser?.quota?.quota_mode === "lifetime"
+            ? "Adds permanent Spend USD or Token credits to this user's lifetime balance."
+            : `Adds one-off Spend USD or Token bonus scoped strictly to period ${topupUser?.quota?.period_key || ""}.`
+        }
+        confirmText="Apply Top-Up"
+        confirmVariant="primary"
+        isConfirming={qSaving}
+        onConfirm={handleApplyTopup}
+      >
+        <div className="grid grid-cols-2 gap-3 text-xs">
+          <div>
+            <label className="block text-content-muted mb-1">Add Spend USD ($)</label>
+            <input
+              type="number"
+              step="0.50"
+              min="0"
+              value={topupUsd}
+              onChange={(e) => setTopupUsd(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+            />
+          </div>
+          <div>
+            <label className="block text-content-muted mb-1">Add Tokens</label>
+            <input
+              type="number"
+              step="10000"
+              min="0"
+              value={topupTokens}
+              onChange={(e) => setTopupTokens(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+            />
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(resetUserTarget)}
+        onClose={() => setResetUserTarget(null)}
+        title="Reset Usage Window?"
+        description={`Reset current quota usage counter for ${resetUserTarget?.email} to $0.00 / 0 tokens? Historical telemetry in Analytics stays intact.`}
+        confirmText="Reset Window"
+        confirmVariant="danger"
+        isConfirming={qSaving}
+        onConfirm={handleConfirmResetWindow}
+      >
+        <label className="flex items-center gap-2 text-xs text-content-secondary cursor-pointer">
+          <input
+            type="checkbox"
+            checked={resetClearBonus}
+            onChange={(e) => setResetClearBonus(e.target.checked)}
+          />
+          <span>Also clear active top-up bonus credits</span>
+        </label>
+      </Modal>
+
+      <Modal
+        isOpen={defaultsModalOpen}
+        onClose={() => setDefaultsModalOpen(false)}
+        title="Global Invite Quota Defaults"
+        description="Applied automatically to newly invited non-admin users when no per-invite override is supplied. Admin invites remain Unlimited by default."
+        confirmText="Save Defaults"
+        confirmVariant="primary"
+        isConfirming={defSaving}
+        onConfirm={handleSaveGlobalDefaults}
+      >
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-content-muted mb-1">Default Mode</label>
+              <select
+                value={defMode}
+                onChange={(e) => setDefMode(e.target.value as QuotaMode)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              >
+                <option value="monthly">Monthly Budget</option>
+                <option value="weekly">Weekly Budget</option>
+                <option value="daily">Daily Budget</option>
+                <option value="lifetime">Lifetime Credits</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-content-muted mb-1">Default Enforcement</label>
+              <select
+                value={defEnforcement}
+                onChange={(e) => setDefEnforcement(e.target.value as QuotaEnforcement)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              >
+                <option value="hard_block">Hard Block</option>
+                <option value="soft_warn">Soft Warn Only</option>
+              </select>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-content-muted mb-1">Default Max Spend USD</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="Blank = Unlimited"
+                value={defUsd}
+                onChange={(e) => setDefUsd(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              />
+            </div>
+            <div>
+              <label className="block text-content-muted mb-1">Default Max Tokens</label>
+              <input
+                type="number"
+                step="1000"
+                min="0"
+                placeholder="Blank = Unlimited"
+                value={defTokens}
+                onChange={(e) => setDefTokens(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3 items-center">
+            <div>
+              <label className="block text-content-muted mb-1">Default Warning (%)</label>
+              <input
+                type="number"
+                min="1"
+                max="99"
+                value={defWarnPct}
+                onChange={(e) => setDefWarnPct(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-canvas border border-border text-content-primary"
+              />
+            </div>
+            <label className="flex items-center gap-2 pt-4 cursor-pointer">
+              <input type="checkbox" checked={defCountLocal} onChange={(e) => setDefCountLocal(e.target.checked)} />
+              <span>Count local free tokens</span>
+            </label>
+          </div>
+        </div>
+      </Modal>
 
       {toast && (
         <div className="fixed bottom-6 right-6 z-50">

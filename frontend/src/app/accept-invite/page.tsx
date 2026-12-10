@@ -5,6 +5,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, ArrowRight, CheckCircle2, Eye, EyeOff, KeyRound, ShieldCheck, UserPlus } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
+import { useBranding } from "@/context/BrandingContext";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { Badge } from "@/components/ui/Badge";
 
 interface InviteInspectResult {
@@ -18,6 +20,7 @@ interface InviteInspectResult {
 export default function AcceptInvitePage() {
   const router = useRouter();
   const { setAuthenticatedUser, refreshAuth } = useAuth();
+  const { branding } = useBranding();
 
   const [inviteToken, setInviteToken] = useState<string>("");
   const [inspectState, setInspectState] = useState<"checking" | "ready" | "error">("checking");
@@ -123,14 +126,20 @@ export default function AcceptInvitePage() {
     <main className="min-h-screen w-full flex items-center justify-center p-4 bg-canvas text-content-primary">
       <div className="w-full max-w-md p-6 sm:p-8 rounded-2xl bg-surface border border-border shadow-modal space-y-6">
         <div className="text-center space-y-2">
-          <div className="w-12 h-12 rounded-xl bg-accent/10 border border-accent/20 flex items-center justify-center mx-auto text-accent">
-            <UserPlus className="w-6 h-6" />
+          <div className="flex items-center justify-center mx-auto">
+            {branding.logo_light_url || branding.logo_dark_url || branding.logo_mark_url ? (
+              <BrandLogo branding={branding} variant="auto" />
+            ) : (
+              <div className="w-12 h-12 rounded-xl bg-accent/10 border border-accent/20 flex items-center justify-center text-accent">
+                <UserPlus className="w-6 h-6" />
+              </div>
+            )}
           </div>
           <h1 className="font-serif text-2xl font-semibold text-content-primary tracking-tight">
             Accept Invitation
           </h1>
           <p className="text-xs sm:text-sm text-content-muted">
-            Activate your VoiceRag workspace account.
+            Activate your {branding.app_title} workspace account.
           </p>
         </div>
 
@@ -269,9 +278,26 @@ export default function AcceptInvitePage() {
               </button>
             </form>
 
-            <div className="flex items-center justify-center gap-1.5 text-[11px] text-content-muted pt-2 border-t border-border">
-              <CheckCircle2 className="w-3.5 h-3.5 text-success" aria-hidden="true" />
-              <span>Single-use encrypted link; verified via Argon2id on completion.</span>
+            <div className="pt-2 border-t border-border text-[11px] text-content-muted space-y-1.5">
+              <div className="flex items-center justify-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-success" aria-hidden="true" />
+                <span>Single-use encrypted link; verified via Argon2id on completion.</span>
+              </div>
+              {(branding.support_email || branding.support_url || branding.copyright_text) && (
+                <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px]">
+                  {branding.support_email && (
+                    <a href={`mailto:${branding.support_email}`} className="text-accent hover:underline">
+                      {branding.support_email}
+                    </a>
+                  )}
+                  {branding.support_url && (
+                    <a href={branding.support_url} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
+                      Support
+                    </a>
+                  )}
+                  {branding.copyright_text && <span>{branding.copyright_text}</span>}
+                </div>
+              )}
             </div>
           </>
         )}

@@ -27,8 +27,15 @@ export function SecretKeyField({
   const [show, setShow] = useState(false);
   const [copied, setCopied] = useState(false);
 
+  const trimmed = (value || "").trim();
+  // Matches GET /api/settings write-only masks: "********", "••••••", or "<prefix>...<last4>"
+  const isMaskedPlaceholder = Boolean(
+    trimmed && (/^[*•]+$/.test(trimmed) || trimmed.includes("..."))
+  );
+  const canReveal = Boolean(trimmed && !isMaskedPlaceholder);
+
   const handleCopy = () => {
-    if (!value) return;
+    if (!canReveal) return;
     navigator.clipboard.writeText(value);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
@@ -48,9 +55,12 @@ export function SecretKeyField({
       <div className="relative flex items-center">
         <input
           id={name}
-          type={show ? "text" : "password"}
+          type={show && canReveal ? "text" : "password"}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            if (isMaskedPlaceholder) setShow(false);
+            onChange(e.target.value);
+          }}
           placeholder={placeholder}
           autoComplete="off"
           spellCheck="false"
@@ -58,7 +68,7 @@ export function SecretKeyField({
         />
 
         <div className="absolute right-1.5 flex items-center gap-1 text-content-muted">
-          {value && (
+          {canReveal && (
             <button
               type="button"
               onClick={handleCopy}
@@ -71,11 +81,23 @@ export function SecretKeyField({
 
           <button
             type="button"
-            onClick={() => setShow(!show)}
-            title={show ? "Hide secret" : "Reveal secret"}
-            className="p-1 hover:text-content-primary rounded transition-colors"
+            disabled={!canReveal}
+            onClick={() => {
+              if (canReveal) setShow(!show);
+            }}
+            title={
+              isMaskedPlaceholder
+                ? "Write-only Vault secret cannot be revealed"
+                : !trimmed
+                  ? "Type a replacement key to toggle visibility"
+                  : show
+                    ? "Hide secret"
+                    : "Reveal secret"
+            }
+            aria-label={show && canReveal ? "Hide secret" : "Reveal secret"}
+            className="p-1 rounded transition-colors enabled:hover:text-content-primary disabled:opacity-35 disabled:cursor-not-allowed"
           >
-            {show ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            {show && canReveal ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
           </button>
         </div>
       </div>

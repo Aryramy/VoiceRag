@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   MessageSquare,
@@ -18,7 +18,10 @@ import {
 } from "lucide-react";
 import { SidebarShell } from "@/components/ui/SidebarShell";
 import { Modal } from "@/components/ui/Modal";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { useAuth } from "@/context/AuthContext";
+import { useBranding } from "@/context/BrandingContext";
+import type { ClientQuotaStatus } from "@/lib/quotaTypes";
 
 export interface SessionItem {
   session_id: string;
@@ -37,9 +40,12 @@ interface ClientSidebarProps {
   approvedSourcesCount?: number;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
+  isMobileOpen?: boolean;
+  onCloseMobile?: () => void;
+  quotaStatus?: ClientQuotaStatus | null;
 }
 
-export function ClientSidebar({
+export const ClientSidebar = React.memo(function ClientSidebar({
   sessions,
   activeSessionId,
   onSelectSession,
@@ -50,6 +56,9 @@ export function ClientSidebar({
   approvedSourcesCount = 0,
   isCollapsed = false,
   onToggleCollapse,
+  isMobileOpen = false,
+  onCloseMobile,
+  quotaStatus,
 }: ClientSidebarProps) {
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
@@ -57,7 +66,14 @@ export function ClientSidebar({
   const [isDeleting, setIsDeleting] = useState(false);
   const [isDark, setIsDark] = useState(true);
   const { user, isAdmin, logout } = useAuth();
+  const { branding } = useBranding();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      setIsDark(document.documentElement.classList.contains("dark"));
+    }
+  }, []);
 
   const handleLogout = async () => {
     setIsLoggingOut(true);
@@ -176,7 +192,10 @@ export function ClientSidebar({
             return (
               <div
                 key={s.session_id}
-                onClick={() => onSelectSession(s.session_id)}
+                onClick={() => {
+                  onSelectSession(s.session_id);
+                  onCloseMobile?.();
+                }}
                 className={`group relative flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
                   isActive
                     ? "bg-surface-hover text-content-primary font-semibold shadow-subtle border border-border"
@@ -223,17 +242,35 @@ export function ClientSidebar({
 
   return (
     <>
+      {isMobileOpen && (
+        <div
+          onClick={onCloseMobile}
+          aria-hidden="true"
+          className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[2px] lg:hidden transition-opacity"
+        />
+      )}
+      <div
+        className={`fixed lg:relative inset-y-0 left-0 z-40 h-full transition-transform duration-200 ease-out lg:translate-x-0 ${
+          isMobileOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
       <SidebarShell
         isCollapsed={isCollapsed}
-        onToggleCollapse={onToggleCollapse}
+        onToggleCollapse={() => {
+          if (typeof window !== "undefined" && window.innerWidth < 1024 && onCloseMobile) {
+            onCloseMobile();
+          } else {
+            onToggleCollapse?.();
+          }
+        }}
         header={
-          <div className="flex items-center gap-2">
-            <div className="w-6 h-6 rounded-md bg-accent flex items-center justify-center text-white font-bold text-xs select-none">
-              V
-            </div>
-            <div>
-              <span className="font-semibold text-sm text-content-primary tracking-tight">VoiceRag</span>
-              <span className="ml-1.5 text-[10px] uppercase font-semibold text-content-muted px-1 py-0.2 rounded bg-surface-subtle border border-border">
+          <div className="flex items-center gap-2 min-w-0">
+            <BrandLogo branding={branding} variant="mark" />
+            <div className="min-w-0 flex items-center">
+              <span className="font-semibold text-sm text-content-primary tracking-tight truncate">
+                {branding.app_title}
+              </span>
+              <span className="ml-1.5 text-[10px] uppercase font-semibold text-content-muted px-1 py-0.2 rounded bg-surface-subtle border border-border shrink-0">
                 {isAdmin ? "Admin" : "Workspace"}
               </span>
             </div>
@@ -283,11 +320,71 @@ export function ClientSidebar({
                 href="/admin"
                 data-testid="nav-admin-console"
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-content-secondary hover:text-accent hover:bg-accent-subtle transition-colors"
-                title="Admin Control Plane"
+                title={`Admin ${branding.admin_portal_title}`}
               >
                 <Shield className="w-3.5 h-3.5 shrink-0" />
-                {!isCollapsed && <span>Admin Console</span>}
+                {!isCollapsed && <span>{branding.admin_portal_title}</span>}
               </Link>
+            )}
+
+            {/* Compact Usage Quota Meter */}
+            {!isCollapsed && quotaStatus && quotaStatus.has_quota_row && (
+              <div
+                data-testid="sidebar-quota-meter"
+                className="px-2.5 py-2 rounded-lg bg-surface-subtle/60 border border-border/70 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-1 text-[10px]">
+                  <span className="font-mono uppercase text-content-muted">
+                    {quotaStatus.quota_mode === "lifetime" ? "Credits" : `${quotaStatus.quota_mode} Quota`}
+                  </span>
+                  <span
+                    className={`font-semibold uppercase font-mono ${
+                      quotaStatus.status === "blocked" || quotaStatus.status === "paused"
+                        ? "text-danger-content"
+                        : quotaStatus.status === "warning" || quotaStatus.status === "exceeded_soft"
+                        ? "text-warning"
+                        : "text-success"
+                    }`}
+                  >
+                    {quotaStatus.status.replace("_", " ")}
+                  </span>
+                </div>
+                {quotaStatus.effective_max_spend_usd !== null && (
+                  <div className="flex items-center justify-between text-[11px] font-mono text-content-primary">
+                    <span>Spend</span>
+                    <span>
+                      ${quotaStatus.used_spend_usd.toFixed(2)} / ${quotaStatus.effective_max_spend_usd.toFixed(2)}
+                    </span>
+                  </div>
+                )}
+                {quotaStatus.effective_max_tokens !== null && (
+                  <div className="flex items-center justify-between text-[11px] font-mono text-content-secondary">
+                    <span>Tokens</span>
+                    <span>
+                      {quotaStatus.used_tokens.toLocaleString()} / {quotaStatus.effective_max_tokens.toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(quotaStatus.effective_max_spend_usd !== null || quotaStatus.effective_max_tokens !== null) && (
+                  <div className="w-full h-1.5 rounded-full bg-surface overflow-hidden border border-border/40">
+                    <div
+                      className={`h-full transition-all ${
+                        quotaStatus.status === "blocked" || quotaStatus.status === "paused"
+                          ? "bg-danger"
+                          : quotaStatus.status === "warning" || quotaStatus.status === "exceeded_soft"
+                          ? "bg-warning"
+                          : "bg-success"
+                      }`}
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.max(quotaStatus.spend_pct ?? 0, quotaStatus.tokens_pct ?? 0)
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
             )}
 
             {/* Authenticated User Identity & Sign Out */}
@@ -330,7 +427,10 @@ export function ClientSidebar({
       >
         {/* + New Chat Button */}
         <button
-          onClick={onNewChat}
+          onClick={() => {
+            onNewChat();
+            onCloseMobile?.();
+          }}
           className="w-full flex items-center justify-center gap-2 px-3 py-2 mb-3 bg-surface hover:bg-surface-hover border border-border rounded-xl text-xs font-semibold text-content-primary shadow-subtle transition-all"
         >
           <Plus className="w-4 h-4 text-accent" />
@@ -350,6 +450,7 @@ export function ClientSidebar({
           </>
         )}
       </SidebarShell>
+      </div>
 
       {/* Delete Confirmation Modal */}
       <Modal
@@ -364,4 +465,4 @@ export function ClientSidebar({
       />
     </>
   );
-}
+});

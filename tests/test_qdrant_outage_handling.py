@@ -149,8 +149,13 @@ def test_live_query_rejection_criteria_performance_and_accuracy(tmp_path, monkey
 
     test_db = tmp_path / "qdrant_live_test_app.db"
     test_qd = tmp_path / "qdrant_live_test_storage"
+    test_offline_qd = tmp_path / "qdrant_live_test_offline"
+    test_ckpt_db = tmp_path / "qdrant_live_test_ckpt.db"
     test_qd.mkdir(parents=True, exist_ok=True)
+    test_offline_qd.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(app_db, "DB_PATH", str(test_db))
+    monkeypatch.setattr(settings, "OFFLINE_QDRANT_PATH", str(test_offline_qd))
+    monkeypatch.setenv("VOICERAG_CHECKPOINT_DB_PATH", str(test_ckpt_db))
     app_db._loop_connections.clear()
     app_db.init_db_sync()
     monkeypatch.setattr(qc_mod, "STORAGE_PATH", str(test_qd))
@@ -183,6 +188,8 @@ def test_live_query_rejection_criteria_performance_and_accuracy(tmp_path, monkey
                     visibility="public",
                     visibility_sync_status="synced",
                 )
+                await asyncio.sleep(0.05)
+                await app_db.close_db_connection()
 
             asyncio.run(_seed())
 

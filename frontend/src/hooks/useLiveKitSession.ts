@@ -2,6 +2,7 @@
 
 import { useState, useCallback } from "react";
 import { authFetch } from "@/lib/apiClient";
+import type { ClientQuotaStatus } from "@/lib/quotaTypes";
 
 export interface SessionState {
   token: string | null;
@@ -10,7 +11,7 @@ export interface SessionState {
   error: string | null;
 }
 
-export function useLiveKitSession() {
+export function useLiveKitSession(onQuotaUpdate?: (q: ClientQuotaStatus) => void) {
   const [session, setSession] = useState<SessionState>({
     token: null,
     url: null,
@@ -39,10 +40,20 @@ export function useLiveKitSession() {
         
         if (!res.ok) {
           const errorData = await res.json().catch(() => ({}));
-          throw new Error(errorData.detail || errorData.error || `Failed to fetch join token (${res.status})`);
+          const detail = errorData?.detail;
+          if (detail && typeof detail === "object") {
+            if (detail.quota && onQuotaUpdate) {
+              onQuotaUpdate(detail.quota as ClientQuotaStatus);
+            }
+            throw new Error(detail.message || `Failed to fetch join token (${res.status})`);
+          }
+          throw new Error(detail || errorData.error || `Failed to fetch join token (${res.status})`);
         }
 
         const data = await res.json();
+        if (data?.quota && onQuotaUpdate) {
+          onQuotaUpdate(data.quota as ClientQuotaStatus);
+        }
         setSession({
           token: data.token,
           url: data.url,
@@ -58,7 +69,7 @@ export function useLiveKitSession() {
         });
       }
     },
-    []
+    [onQuotaUpdate]
   );
 
   const disconnect = useCallback((reason?: string) => {
